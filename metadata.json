@@ -1,0 +1,6 @@
+{
+  "name": "Kadro Studio",
+  "description": "Estudio de grabación y transmisión similar a OBS Studio que detecta y se adapta automáticamente al entorno de tu PC con Windows 10.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
