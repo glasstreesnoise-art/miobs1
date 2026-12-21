@@ -131,8 +131,30 @@ test('Tauri desktop config, least-privilege capabilities, icons, and Windows bui
   assert.equal(conf.productName, 'Kadro Studio');
   assert.deepEqual(conf.bundle.targets, ['nsis']);
   assert.equal(conf.bundle.windows.nsis.installMode, 'currentUser');
-  assert.equal(conf.bundle.windows.nsis.deleteAppDataOnUninstall, false);
-  assert.equal(conf.bundle.windows.nsis.createDesktopShortcut, true);
+  assert.deepEqual(conf.bundle.windows.nsis.languages, ['Spanish', 'English']);
+  assert.equal(conf.bundle.windows.nsis.displayLanguageSelector, false);
+  assert.equal('createDesktopShortcut' in conf.bundle.windows.nsis, false);
+  assert.equal('deleteAppDataOnUninstall' in conf.bundle.windows.nsis, false);
+  const validNsisKeys = new Set([
+    'template',
+    'installerTarget',
+    'headerImage',
+    'sidebarImage',
+    'installerIcon',
+    'uninstallerIcon',
+    'uninstallerHeaderImage',
+    'installMode',
+    'languages',
+    'customLanguageFiles',
+    'displayLanguageSelector',
+    'compression',
+    'startMenuFolder',
+    'installerHooks',
+    'minimumWebview2Version',
+  ]);
+  for (const key of Object.keys(conf.bundle.windows.nsis)) {
+    assert.ok(validNsisKeys.has(key), `Unknown Tauri v2 NsisConfig field: ${key}`);
+  }
   assert.ok(conf.app.security.csp.includes("default-src 'self'"));
   assert.ok(!conf.app.security.csp.includes("'unsafe-eval'"));
   assert.ok(conf.app.security.csp.includes("object-src 'none'"));

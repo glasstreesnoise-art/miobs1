@@ -57,9 +57,7 @@
       "nsis": {
         "installMode": "currentUser",
         "languages": ["Spanish", "English"],
-        "displayLanguageSelector": false,
-        "createDesktopShortcut": true,
-        "deleteAppDataOnUninstall": false
+        "displayLanguageSelector": false
       }
     }
   }

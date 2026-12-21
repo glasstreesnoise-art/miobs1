@@ -44,8 +44,8 @@ Configuración actual (`src-tauri/tauri.conf.json`):
 - `targets`: `["nsis"]`
 - `installMode`: `currentUser` (no exige permisos de administrador).
 - `languages`: `["Spanish", "English"]`.
-- `createDesktopShortcut`: `true`.
-- `deleteAppDataOnUninstall`: `false` (conserva proyectos y ajustes del usuario al desinstalar).
+- `displayLanguageSelector`: `false`.
+- Acceso directo en el escritorio y conservación de datos al desinstalar: comportamiento nativo predeterminado de NSIS en Tauri v2 (no se declaran claves no soportadas en `tauri.conf.json`).
 - Firma de código: `certificateThumbprint` en `null` (sin firma comercial).
 
 ## 4. Acompañamiento de FFmpeg y licencias (GPL vs LGPL)
