@@ -169,9 +169,15 @@ test('Tauri desktop config, least-privilege capabilities, icons, and Windows bui
   assert.ok(workflow.includes('runs-on: windows-latest'));
   assert.ok(workflow.includes('FFmpeg-Builds/FFmpeg-Builds/releases/latest'));
   assert.ok(!workflow.includes('ffmpeg-n7.1-latest-win64-gpl-7.1.zip'));
+  assert.ok(workflow.includes('bun install --frozen-lockfile'));
+  assert.ok(!workflow.includes('--legacy-peer-deps'));
+  assert.ok(!workflow.includes('npm install --force'));
   assert.ok(workflow.includes('KadroStudio-Setup.exe'));
-  assert.ok(workflow.includes('softprops/action-gh-release@v2'));
+  assert.ok(workflow.includes('softprops/action-gh-release@v3'));
   assert.ok(workflow.includes('cargo test --manifest-path src-tauri/Cargo.toml'));
+
+  const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+  assert.match(pkg.devDependencies.esbuild, /^\^0\.(27|28)\./);
 });
 
 test('Real FFmpeg RTMPS/TLS loopback handshake performs encrypted transport (self-signed local server, NOT YouTube)', async () => {
