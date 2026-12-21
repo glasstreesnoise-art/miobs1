@@ -31,11 +31,15 @@ import type {
   AudioChannelId,
   AudioChannelState,
   MediaDeviceOption,
+  PipelineStageState,
+  RecordingContainer,
+  RecordingEngineSnapshot,
   SceneSource,
   StudioScene,
   VideoEffectPreset,
   VideoEffectsConfig,
 } from '../types/studio';
+import { CONTAINER_OPTIONS } from '../utils/recordingEngine';
 import {
   buildCanvasFilterString,
   DEFAULT_VIDEO_EFFECTS,
@@ -83,12 +87,26 @@ interface StudioWorkspaceProps {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   captureError: string | null;
   onDismissError: () => void;
+  recordingSnapshot?: RecordingEngineSnapshot;
+  recordingContainer?: RecordingContainer;
+  onChangeRecordingContainer?: (container: RecordingContainer) => void;
+  qsvStatus?: string | null;
 }
+
+const STAGE_LABEL: Record<PipelineStageState, string> = {
+  idle: 'En espera',
+  active: 'Activo',
+  paused: 'Pausado',
+  finalizing: 'Finalizando',
+  error: 'Error',
+  disconnected: 'Desconectado',
+};
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 // Direct-DOM VU meter to avoid 15-20Hz React re-renders on low-spec CPUs
@@ -204,6 +222,10 @@ export function StudioWorkspace({
   canvasRef,
   captureError,
   onDismissError,
+  recordingSnapshot,
+  recordingContainer = 'webm',
+  onChangeRecordingContainer,
+  qsvStatus = null,
 }: StudioWorkspaceProps) {
   const activeScene = scenes.find((s) => s.id === activeSceneId) || scenes[0];
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
@@ -262,17 +284,55 @@ export function StudioWorkspace({
     }
   }, [cameraStream]);
 
-  // Preload any image sources
+  // Cleanup hidden video elements, scratch canvas, and image cache on unmount
+  useEffect(() => {
+    const imagesMap = loadedImagesRef.current;
+    return () => {
+      if (screenVideoRef.current) {
+        screenVideoRef.current.pause();
+        screenVideoRef.current.srcObject = null;
+        screenVideoRef.current = null;
+      }
+      if (cameraVideoRef.current) {
+        cameraVideoRef.current.pause();
+        cameraVideoRef.current.srcObject = null;
+        cameraVideoRef.current = null;
+      }
+      chromaScratchRef.current = null;
+      imagesMap.forEach((img) => {
+        img.src = '';
+      });
+      imagesMap.clear();
+    };
+  }, []);
+
+  // Preload active scene image sources & prune removed ones
   useEffect(() => {
     if (!activeScene) return;
+    const activeUrls = new Set<string>();
     activeScene.sources.forEach((src) => {
-      if (src.kind === 'image' && src.imageUrl && !loadedImagesRef.current.has(src.imageUrl)) {
-        const img = new Image();
-        img.src = src.imageUrl;
-        loadedImagesRef.current.set(src.imageUrl, img);
+      if (src.kind === 'image' && src.imageUrl) {
+        activeUrls.add(src.imageUrl);
+        if (!loadedImagesRef.current.has(src.imageUrl)) {
+          const img = new Image();
+          img.src = src.imageUrl;
+          loadedImagesRef.current.set(src.imageUrl, img);
+        }
       }
     });
-  }, [activeScene]);
+    const referencedEverywhere = new Set<string>();
+    scenes.forEach((sc) =>
+      sc.sources.forEach((src) => {
+        if (src.kind === 'image' && src.imageUrl) referencedEverywhere.add(src.imageUrl);
+      })
+    );
+    loadedImagesRef.current.forEach((img, url) => {
+      if (!activeUrls.has(url) && !referencedEverywhere.has(url)) {
+        img.src = '';
+        loadedImagesRef.current.delete(url);
+      }
+    });
+  }, [activeScene, scenes]);
 
   // Smart Canvas Compositor Loop:
   // - Draws only once in static standby (0% CPU when no live camera/screen)
@@ -1126,7 +1186,9 @@ export function StudioWorkspace({
                     </button>
                   )}
                   <span className="text-xs text-slate-500 font-mono tabular-nums">
-                    {(profile.sampleRateHz / 1000).toFixed(1)} kHz
+                    {profile.sampleRateHz > 0
+                      ? `${(profile.sampleRateHz / 1000).toFixed(1)} kHz`
+                      : 'Auto'}
                   </span>
                   <button
                     type="button"
@@ -1662,7 +1724,10 @@ export function StudioWorkspace({
                   <div className="flex justify-between">
                     <span className="text-slate-500">Audio</span>
                     <span className="font-mono tabular-nums text-slate-200">
-                      {(profile.sampleRateHz / 1000).toFixed(1)} kHz · {profile.audioBitrateKbps} kbps
+                      {profile.sampleRateHz > 0
+                        ? `${(profile.sampleRateHz / 1000).toFixed(1)} kHz`
+                        : 'Auto (nativa)'}{' '}
+                      · {profile.audioBitrateKbps} kbps
                     </span>
                   </div>
                 </div>
@@ -1678,19 +1743,96 @@ export function StudioWorkspace({
             </div>
           )}
 
-          {isRecording && (
-            <div className="mt-auto border-t border-slate-800/80 pt-4 space-y-1.5 text-xs">
-              <div className="flex items-center justify-between text-slate-300">
-                <span>Tiempo grabado</span>
-                <span className="font-mono tabular-nums text-white">
-                  {Math.floor(recordingSeconds / 60)}:
-                  {String(recordingSeconds % 60).padStart(2, '0')}
+          {/* Compact Stage 3 Recording Engine status block */}
+          {recordingSnapshot && (
+            <div className="mt-auto border-t border-slate-800/80 pt-4 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-slate-200">Motor de grabación</span>
+                <span
+                  className={`font-mono text-[11px] ${
+                    recordingSnapshot.isRamFallback ? 'text-amber-300' : 'text-emerald-300'
+                  }`}
+                >
+                  {recordingSnapshot.backend === 'tauri_disk'
+                    ? 'Disco directo'
+                    : recordingSnapshot.backend === 'web_fs_access'
+                      ? 'Disco progresivo'
+                      : 'RAM (respaldo)'}
                 </span>
               </div>
-              <div className="flex items-center justify-between text-slate-400">
-                <span>Tamaño estimado</span>
-                <span className="font-mono tabular-nums">{formatBytes(recordedBytes)}</span>
+
+              <div className="space-y-1 text-[11px]">
+                <div className="flex justify-between text-slate-400">
+                  <span>Captura / Codif. / Grab.</span>
+                  <span className="font-mono text-slate-200">
+                    {STAGE_LABEL[recordingSnapshot.captureState]} ·{' '}
+                    {STAGE_LABEL[recordingSnapshot.encodingState]} ·{' '}
+                    {STAGE_LABEL[recordingSnapshot.recordingState]}
+                  </span>
+                </div>
+                <div className="flex justify-between text-slate-400">
+                  <span>Codificador activo</span>
+                  <span className="text-slate-200 truncate max-w-[160px]" title={qsvStatus || recordingSnapshot.encoderLabel}>
+                    {recordingSnapshot.encoderLabel}
+                  </span>
+                </div>
+                <div className="flex justify-between text-slate-400">
+                  <span>Espacio disponible</span>
+                  <span
+                    className={`font-mono tabular-nums ${
+                      recordingSnapshot.lowSpaceWarning ? 'text-amber-300' : 'text-slate-200'
+                    }`}
+                  >
+                    {recordingSnapshot.freeBytes !== null
+                      ? formatBytes(recordingSnapshot.freeBytes)
+                      : 'No disponible'}
+                  </span>
+                </div>
+                {isRecording && (
+                  <>
+                    <div className="flex justify-between text-slate-300">
+                      <span>Tiempo / Escrito</span>
+                      <span className="font-mono tabular-nums text-white">
+                        {Math.floor(recordingSeconds / 60)}:
+                        {String(recordingSeconds % 60).padStart(2, '0')} ·{' '}
+                        {formatBytes(recordedBytes)}
+                      </span>
+                    </div>
+                  </>
+                )}
               </div>
+
+              {onChangeRecordingContainer && !isRecording && (
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Formato de archivo
+                  </label>
+                  <select
+                    value={recordingContainer}
+                    onChange={(e) =>
+                      onChangeRecordingContainer(e.target.value as RecordingContainer)
+                    }
+                    className="w-full px-2 py-1 text-[11px] bg-[#090D14] border border-slate-700 rounded text-slate-200 focus:outline-none focus:border-blue-500"
+                  >
+                    {(Object.keys(CONTAINER_OPTIONS) as RecordingContainer[]).map((k) => (
+                      <option key={k} value={k}>
+                        {CONTAINER_OPTIONS[k].label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {recordingSnapshot.warning && (
+                <p className="text-[11px] text-amber-300 leading-snug">
+                  {recordingSnapshot.warning}
+                </p>
+              )}
+              {qsvStatus && !recordingSnapshot.warning && (
+                <p className="text-[10px] text-slate-500 leading-snug">
+                  Quick Sync: {qsvStatus}
+                </p>
+              )}
             </div>
           )}
         </aside>

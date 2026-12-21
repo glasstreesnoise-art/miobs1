@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react';
 import { AudioWaveform, CheckCircle2, HelpCircle, RefreshCw, ShieldAlert } from 'lucide-react';
-import type { AsioRoutingMode, HardwareProbeResult } from '../types/studio';
+import type { AdaptiveProfile, AsioRoutingMode, HardwareProbeResult } from '../types/studio';
+import { NativeAudioPanel } from './NativeAudioPanel';
 
 interface DiagnosticsViewProps {
   probe: HardwareProbeResult | null;
+  profile: AdaptiveProfile;
   asioMode: AsioRoutingMode;
-  sampleRateHz: 44100 | 48000;
+  sampleRateHz: number;
   onChangeAsioMode: (mode: AsioRoutingMode) => void;
   onApplySafeFallback: () => void;
 }
@@ -96,6 +98,7 @@ const WIN10_ISSUES = [
 
 export function DiagnosticsView({
   probe,
+  profile,
   asioMode,
   sampleRateHz,
   onChangeAsioMode,
@@ -144,17 +147,31 @@ export function DiagnosticsView({
               Soluciones reales para usar tu PreSonus AudioBox GO y tu iCON Utrack Pro (4 canales) junto con Cubase 5 sin perder el audio en grabación.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              onApplySafeFallback();
-              setSafeApplied(true);
-            }}
-            className="px-4 py-2 text-xs font-semibold bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 rounded-md transition-colors whitespace-nowrap shrink-0"
-          >
-            {safeApplied ? 'Modo seguro 720p30 aplicado' : 'Activar modo seguro 720p30'}
-          </button>
+          <div className="flex flex-col items-end gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                onApplySafeFallback();
+                setSafeApplied(true);
+              }}
+              className="px-4 py-2 text-xs font-semibold bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              {safeApplied ? 'Modo seguro 720p30 aplicado' : 'Activar modo seguro 720p30'}
+            </button>
+            {safeApplied && (
+              <span className="text-[11px] font-mono tabular-nums text-emerald-300 text-right">
+                {profile.outputWidth}×{profile.outputHeight} · {profile.fps} fps · {profile.encoderLabel}
+              </span>
+            )}
+          </div>
         </div>
+
+        {safeApplied && !probe?.supportedMimeTypes?.some((m) => m.includes('h264') || m.includes('avc1')) && (
+          <div className="bg-amber-950/40 border border-amber-800/60 rounded-md px-4 py-2.5 text-xs text-amber-200">
+            Nota: el navegador no reporta grabación directa en H.264/AVC; se mantendrá tu codificador preferido para exportar a OBS, pero la grabación web usará{' '}
+            <span className="font-mono">{probe?.preferredMimeType || 'video/webm'}</span>.
+          </div>
+        )}
 
         {/* Cubase 5 + ASIO Dual-Interface Interactive Guide */}
         <section className="bg-[#0E131D] border border-slate-800/90 rounded-lg p-6 space-y-5">
@@ -171,7 +188,7 @@ export function DiagnosticsView({
               </div>
             </div>
             <div className="text-xs font-mono tabular-nums text-slate-300 shrink-0">
-              Proyecto: {(sampleRateHz / 1000).toFixed(1)} kHz
+              Proyecto: {sampleRateHz > 0 ? `${(sampleRateHz / 1000).toFixed(1)} kHz` : 'Auto (nativa)'}
             </div>
           </div>
 
@@ -283,6 +300,12 @@ export function DiagnosticsView({
             </div>
           </div>
         </section>
+
+        {/* Stage 4: Compact Native Audio Capability & Routing Panel */}
+        <NativeAudioPanel
+          browserAudioInputs={probe?.audioInputs || []}
+          currentSampleRateHz={sampleRateHz}
+        />
 
         {/* General Win10 Troubleshooting Guides */}
         <section className="space-y-4">

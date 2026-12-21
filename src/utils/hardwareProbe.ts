@@ -184,6 +184,17 @@ export async function probeEnvironment(): Promise<HardwareProbeResult> {
   };
 }
 
+export function applySafeMode720p30(prev: EnvironmentOverrides): EnvironmentOverrides {
+  return {
+    ...prev,
+    goal: 'low_spec',
+    ecoMode: true,
+    ecoResolution: '720p',
+    preferredFps: 30,
+    minimalUiWhileRecording: true,
+  };
+}
+
 export function computeAdaptiveProfile(
   probe: HardwareProbeResult,
   overrides: EnvironmentOverrides
@@ -214,7 +225,7 @@ export function computeAdaptiveProfile(
     canvasHeight = use540p ? 540 : 720;
     outputWidth = canvasWidth;
     outputHeight = canvasHeight;
-    fps = overrides.ecoMode ? 24 : 30;
+    fps = overrides.preferredFps ?? (overrides.ecoMode ? 24 : 30);
     if (use540p) {
       videoBitrateKbps = overrides.outputMode === 'streaming' ? 2000 : 2500;
     } else {
@@ -308,8 +319,13 @@ export function computeAdaptiveProfile(
     );
   }
 
+  const rateLabel =
+    overrides.sampleRateHz > 0
+      ? `${(overrides.sampleRateHz / 1000).toFixed(1)} kHz (${overrides.sampleRateHz} Hz)`
+      : 'la frecuencia nativa automática del dispositivo';
+
   reasons.push(
-    `Frecuencia de muestreo fijada en ${(overrides.sampleRateHz / 1000).toFixed(1)} kHz para coincidir exactamente con tu proyecto de Cubase 5.`
+    `Frecuencia de muestreo configurada en ${rateLabel} para adaptarse a tu interfaz y proyecto de Cubase 5.`
   );
 
   const win10Tips: string[] = [];
@@ -336,7 +352,9 @@ export function computeAdaptiveProfile(
   }
 
   win10Tips.push(
-    `Asegura que Windows (mmsys.cpl), Cubase 5 (Mayús+S) y el mezclador estén todos en ${overrides.sampleRateHz} Hz.`
+    overrides.sampleRateHz > 0
+      ? `Asegura que Windows (mmsys.cpl), Cubase 5 (Mayús+S) y el mezclador estén todos en ${overrides.sampleRateHz} Hz.`
+      : 'Con frecuencia automática, Windows (mmsys.cpl) y el navegador negociarán la frecuencia nativa de la interfaz; asegúrate de igualarla en Cubase 5 (Mayús+S).'
   );
 
   const goalNames: Record<EnvironmentOverrides['goal'], string> = {

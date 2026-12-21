@@ -1,14 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   AudioWaveform,
   Circle,
   Download,
+  FolderOpen,
   Mic,
   Pause,
   Piano,
   Play,
   Repeat,
   RotateCcw,
+  Save,
   Sliders,
   Square,
   Trash2,
@@ -20,6 +24,7 @@ import type {
   ChannelFxConfig,
   DawTrackMeta,
   FxTargetId,
+  MediaCapabilitiesReport,
   SynthPresetId,
   VstChainPresetId,
   VstSlotState,
@@ -33,6 +38,17 @@ import {
   encodeAudioBufferToWavBlob,
 } from '../utils/audioEffects';
 import type { StudioAudioEngine } from '../utils/audioEngine';
+import {
+  clampNonDestructiveClip,
+  clampOffsetSec,
+  clampPan,
+  getTimelineTotalDuration,
+  inspectOfflineExportOmissions,
+} from '../utils/dawEngine';
+import {
+  buildRecordingFilename,
+  ProgressiveRecorderController,
+} from '../utils/recordingEngine';
 
 interface MiniDawViewProps {
   audioEngine: StudioAudioEngine;
@@ -48,9 +64,19 @@ interface MiniDawViewProps {
   tracks: DawTrackMeta[];
   onAddTrack: (track: DawTrackMeta) => void;
   onUpdateTrack: (id: string, patch: Partial<DawTrackMeta>) => void;
+  onReorderTrack?: (id: string, direction: 'up' | 'down') => void;
   onDeleteTrack: (id: string) => void;
   isGlobalVideoRecording: boolean;
   minimalUiWhileRecording: boolean;
+  projectName?: string;
+  onChangeProjectName?: (name: string) => void;
+  bpm?: number;
+  onChangeBpm?: (bpm: number) => void;
+  isDesktop?: boolean;
+  recordingsDir?: string;
+  mediaCaps?: MediaCapabilitiesReport | null;
+  onSaveProject?: () => void;
+  onOpenProject?: () => void;
 }
 
 const SYNTH_KEYS: {
@@ -169,14 +195,30 @@ export function MiniDawView({
   tracks,
   onAddTrack,
   onUpdateTrack,
+  onReorderTrack,
   onDeleteTrack,
   isGlobalVideoRecording,
   minimalUiWhileRecording,
+  projectName = 'Sesión Kadro',
+  onChangeProjectName,
+  bpm: externalBpm,
+  onChangeBpm,
+  isDesktop = false,
+  recordingsDir = '',
+  mediaCaps = null,
+  onSaveProject,
+  onOpenProject,
 }: MiniDawViewProps) {
   const [selectedTarget, setSelectedTarget] = useState<FxTargetId>('master');
   const [isPlaying, setIsPlaying] = useState(false);
   const [playheadSec, setPlayheadSec] = useState(0);
-  const [bpm, setBpm] = useState(110);
+  const [localBpm, setLocalBpm] = useState(110);
+  const bpm = externalBpm ?? localBpm;
+  const setBpm = (next: number) => {
+    const safe = Math.max(50, Math.min(200, next || 110));
+    setLocalBpm(safe);
+    onChangeBpm?.(safe);
+  };
   const [metronomeOn, setMetronomeOn] = useState(false);
   const [drumBeatOn, setDrumBeatOn] = useState(false);
 
@@ -184,12 +226,16 @@ export function MiniDawView({
   const [isRecordingTrack, setIsRecordingTrack] = useState(false);
   const [trackRecSeconds, setTrackRecSeconds] = useState(0);
   const [dawError, setDawError] = useState<string | null>(null);
+  const [dawNotice, setDawNotice] = useState<string | null>(null);
+  const [relinkTrackId, setRelinkTrackId] = useState<string | null>(null);
 
   const [synthPreset, setSynthPreset] = useState<SynthPresetId>('epiano');
   const [activeNoteMap, setActiveNoteMap] = useState<Record<string, boolean>>({});
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const relinkInputRef = useRef<HTMLInputElement | null>(null);
   const trackRecorderRef = useRef<MediaRecorder | null>(null);
+  const trackDiskControllerRef = useRef<ProgressiveRecorderController | null>(null);
   const trackChunksRef = useRef<Blob[]>([]);
   const activeVoiceReleasesRef = useRef<Map<string, () => void>>(new Map());
   const stepIndexRef = useRef(0);
@@ -205,7 +251,7 @@ export function MiniDawView({
       ? selectedTarget
       : 'master';
 
-  const maxTrackDuration = tracks.reduce((max, t) => Math.max(max, t.durationSec), 0);
+  const maxTrackDuration = getTimelineTotalDuration(tracks);
 
   useEffect(() => {
     audioEngine.updateTrackMix(tracks);
@@ -266,6 +312,39 @@ export function MiniDawView({
     }, 1000);
     return () => window.clearInterval(id);
   }, [isRecordingTrack]);
+
+  // Release held synth notes when leaving DAW view so notes never drone on tab switch
+  useEffect(() => {
+    if (!isDawVisible && activeVoiceReleasesRef.current.size > 0) {
+      activeVoiceReleasesRef.current.forEach((rel) => rel());
+      activeVoiceReleasesRef.current.clear();
+      setActiveNoteMap({});
+    }
+  }, [isDawVisible]);
+
+  // Cleanup on true component unmount (not tab switch, since MiniDawView stays mounted via CSS)
+  useEffect(() => {
+    const voicesMap = activeVoiceReleasesRef.current;
+    return () => {
+      voicesMap.forEach((rel) => rel());
+      voicesMap.clear();
+      const rec = trackRecorderRef.current;
+      if (rec && rec.state !== 'inactive') {
+        try {
+          rec.onstop = null;
+          rec.stop();
+        } catch {
+          // ignore
+        }
+      }
+      if (trackDiskControllerRef.current) {
+        void trackDiskControllerRef.current.finish().catch(() => {});
+        trackDiskControllerRef.current = null;
+      }
+      trackRecorderRef.current = null;
+      trackChunksRef.current = [];
+    };
+  }, []);
 
   useEffect(() => {
     if (!isDawVisible) return;
@@ -334,17 +413,18 @@ export function MiniDawView({
     const files = e.target.files;
     if (!files || files.length === 0) return;
     setDawError(null);
+    setDawNotice(null);
 
     for (const file of Array.from(files)) {
       try {
         const trackId = `trk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        const url = URL.createObjectURL(file);
         const meta = await audioEngine.decodeAudioBlob(
           trackId,
           file.name.replace(/\.[^.]+$/, ''),
           'imported',
           file,
-          url
+          undefined,
+          file.name
         );
         onAddTrack(meta);
         setSelectedTarget(trackId);
@@ -355,6 +435,35 @@ export function MiniDawView({
       }
     }
     e.target.value = '';
+  };
+
+  const handleRelinkAudioFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const targetId = relinkTrackId;
+    e.target.value = '';
+    setRelinkTrackId(null);
+    if (!file || !targetId) return;
+    try {
+      setDawError(null);
+      const existing = tracks.find((t) => t.id === targetId);
+      const decoded = await audioEngine.decodeAudioBlob(
+        targetId,
+        existing?.name || file.name.replace(/\.[^.]+$/, ''),
+        existing?.kind || 'imported',
+        file,
+        undefined,
+        file.name
+      );
+      onUpdateTrack(targetId, {
+        durationSec: decoded.durationSec,
+        peaks: decoded.peaks,
+        sourceFileRef: file.name,
+        missingSource: false,
+      });
+      setDawNotice(`Audio revinculado en "${existing?.name || file.name}" conservando posición y recortes.`);
+    } catch {
+      setDawError(`No se pudo decodificar "${file.name}" para revincular la pista.`);
+    }
   };
 
   const handleTogglePlay = () => {
@@ -374,7 +483,7 @@ export function MiniDawView({
     setPlayheadSec(0);
   };
 
-  const handleToggleTrackRecord = () => {
+  const handleToggleTrackRecord = async () => {
     if (isRecordingTrack && trackRecorderRef.current) {
       if (trackRecorderRef.current.state !== 'inactive') {
         trackRecorderRef.current.stop();
@@ -400,9 +509,39 @@ export function MiniDawView({
 
     try {
       setDawError(null);
+      setDawNotice(null);
       const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
         ? 'audio/webm;codecs=opus'
         : 'audio/webm';
+
+      // In Tauri desktop with a valid folder, stream chunks directly to disk (O(1) RAM)
+      let diskController: ProgressiveRecorderController | null = null;
+      if (isDesktop && recordingsDir) {
+        try {
+          const filename = buildRecordingFilename(`DAW_${recordSource}_${tracks.length + 1}`, 'mkv');
+          diskController = new ProgressiveRecorderController({
+            directory: recordingsDir,
+            filename,
+            container: 'mkv',
+            mimeType,
+            encoderId: mediaCaps?.recommendedEncoderId || 'libx264',
+            ffmpegAvailable: Boolean(mediaCaps?.ffmpegAvailable),
+            width: 0,
+            height: 0,
+            fps: 0,
+            videoBitrateKbps: 0,
+            audioBitrateKbps: 192,
+            sampleRateHz: audioEngine.getActualSampleRate() || 48000,
+          });
+          await diskController.start();
+          trackDiskControllerRef.current = diskController;
+        } catch {
+          diskController = null;
+          trackDiskControllerRef.current = null;
+          setDawNotice('No se pudo abrir escritura progresiva en disco; se usará búfer de sesión.');
+        }
+      }
+
       const rec = new MediaRecorder(tapStream, {
         mimeType,
         audioBitsPerSecond: 192000,
@@ -413,12 +552,30 @@ export function MiniDawView({
 
       rec.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
+          // Always keep local decoded take in bounded chunks for immediate track playback;
+          // when diskController is active, every chunk is also flushed progressively to `.part` on disk.
+          if (diskController) {
+            diskController.enqueueChunk(ev.data);
+          }
           trackChunksRef.current.push(ev.data);
         }
       };
 
       rec.onstop = async () => {
+        const activeDisk = trackDiskControllerRef.current;
+        trackDiskControllerRef.current = null;
+        let savedPathRef: string | undefined;
+        if (activeDisk) {
+          try {
+            const done = await activeDisk.finish();
+            savedPathRef = done.savedPath || undefined;
+          } catch {
+            setDawError('La pista se capturó pero no se pudo finalizar el archivo en disco.');
+          }
+        }
         const blob = new Blob(trackChunksRef.current, { type: mimeType });
+        trackChunksRef.current = [];
+        trackRecorderRef.current = null;
         if (blob.size < 256) return;
         const id = `rec-trk-${Date.now()}`;
         const labelPrefix =
@@ -432,13 +589,29 @@ export function MiniDawView({
             id,
             `${labelPrefix} #${tracks.length + 1}`,
             'recorded',
-            blob
+            blob,
+            undefined,
+            savedPathRef
           );
           onAddTrack(meta);
           setSelectedTarget(id);
+          if (savedPathRef) {
+            setDawNotice(`Toma guardada progresivamente en: ${savedPathRef}`);
+          }
         } catch {
           setDawError('Se capturó el audio, pero el navegador no pudo decodificar la pista.');
         }
+      };
+
+      rec.onerror = () => {
+        if (trackDiskControllerRef.current) {
+          void trackDiskControllerRef.current.finish().catch(() => {});
+          trackDiskControllerRef.current = null;
+        }
+        trackChunksRef.current = [];
+        trackRecorderRef.current = null;
+        setIsRecordingTrack(false);
+        setDawError('Ocurrió un error al grabar la pista interna.');
       };
 
       rec.start(250);
@@ -451,14 +624,43 @@ export function MiniDawView({
 
   const handleDownloadWav = (track: DawTrackMeta) => {
     const buffer = audioEngine.getTrackBuffer(track.id);
-    if (!buffer) return;
+    if (!buffer) {
+      setDawError('Esta pista no tiene audio cargado en memoria.');
+      return;
+    }
     const wavBlob = encodeAudioBufferToWavBlob(buffer);
     const url = URL.createObjectURL(wavBlob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${track.name.replace(/[^a-zA-Z0-9_-]/g, '_')}.wav`;
+    a.download = `${track.name.replace(/[^a-zA-Z0-9_-]/g, '_')}_original.wav`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleExportFullMixWav = () => {
+    setDawError(null);
+    setDawNotice(null);
+    const { blob, stats } = audioEngine.exportOfflineMixWav(tracks, masterVolume);
+    if (stats.audibleTrackCount === 0 || stats.frames === 0) {
+      setDawError('No hay pistas audibles cargadas para exportar la mezcla completa.');
+      return;
+    }
+    const omissions = inspectOfflineExportOmissions(
+      tracks,
+      fxConfigs,
+      drumBeatOn || metronomeOn
+    );
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const safeTitle = (projectName || 'mezcla_kadro').replace(/[^a-zA-Z0-9_-]/g, '_');
+    a.download = `${safeTitle}_mezcla_${stats.sampleRate}Hz.wav`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const baseMsg = stats.clippingPrevented
+      ? `Mezcla exportada (${stats.audibleTrackCount} pistas, ${stats.sampleRate} Hz). Limitador suave evitó clipping.`
+      : `Mezcla completa exportada (${stats.audibleTrackCount} pistas, ${stats.sampleRate} Hz, sin clipping).`;
+    setDawNotice(omissions.warningMessage ? `${baseMsg} ${omissions.warningMessage}` : baseMsg);
   };
 
   const currentFx: ChannelFxConfig =
@@ -583,7 +785,7 @@ export function MiniDawView({
 
           <button
             type="button"
-            onClick={handleToggleTrackRecord}
+            onClick={() => void handleToggleTrackRecord()}
             className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
               isRecordingTrack
                 ? 'bg-red-600 hover:bg-red-500 text-white'
@@ -599,7 +801,37 @@ export function MiniDawView({
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-2.5 text-xs">
+          <input
+            type="text"
+            value={projectName}
+            onChange={(e) => onChangeProjectName?.(e.target.value)}
+            aria-label="Nombre del proyecto Mini DAW"
+            placeholder="Sesión Kadro"
+            className="w-36 px-2 py-1 text-xs bg-[#090D14] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-blue-500"
+          />
+
+          {onSaveProject && (
+            <button
+              type="button"
+              onClick={onSaveProject}
+              title="Guardar proyecto (.kadro.json)"
+              className="p-1.5 bg-slate-800/70 hover:bg-slate-800 border border-slate-700 text-slate-300 rounded-md"
+            >
+              <Save className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {onOpenProject && (
+            <button
+              type="button"
+              onClick={onOpenProject}
+              title="Abrir proyecto (.kadro.json)"
+              className="p-1.5 bg-slate-800/70 hover:bg-slate-800 border border-slate-700 text-slate-300 rounded-md"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+            </button>
+          )}
+
           <div className="flex items-center gap-1.5">
             <span className="text-slate-400">BPM</span>
             <input
@@ -640,6 +872,17 @@ export function MiniDawView({
 
           <button
             type="button"
+            onClick={handleExportFullMixWav}
+            disabled={tracks.length === 0}
+            title="Exportar mezcla completa respetando volumen, panorama, mute, solo y recortes"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-emerald-700/80 hover:bg-emerald-600 disabled:opacity-40 text-white rounded-md transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Mezcla WAV</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => fileInputRef.current?.click()}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors whitespace-nowrap shrink-0"
           >
@@ -654,6 +897,13 @@ export function MiniDawView({
             className="hidden"
             onChange={(e) => void handleImportAudioFiles(e)}
           />
+          <input
+            ref={relinkInputRef}
+            type="file"
+            accept="audio/*"
+            className="hidden"
+            onChange={(e) => void handleRelinkAudioFile(e)}
+          />
         </div>
       </div>
 
@@ -666,6 +916,19 @@ export function MiniDawView({
             className="text-amber-300 hover:text-white font-medium whitespace-nowrap"
           >
             Cerrar aviso
+          </button>
+        </div>
+      )}
+
+      {dawNotice && (
+        <div className="bg-emerald-950/40 border-b border-emerald-700/50 px-6 py-2 flex items-center justify-between gap-4 text-xs text-emerald-200">
+          <span>{dawNotice}</span>
+          <button
+            type="button"
+            onClick={() => setDawNotice(null)}
+            className="text-emerald-300 hover:text-white font-medium whitespace-nowrap"
+          >
+            OK
           </button>
         </div>
       )}
@@ -776,23 +1039,32 @@ export function MiniDawView({
                 </div>
               ) : (
                 <div className="border border-slate-800/90 bg-[#0E131D] rounded-lg divide-y divide-slate-800/80">
-                  {tracks.map((trk) => {
+                  {tracks.map((trk, idx) => {
                     const isSel = activeTarget === trk.id;
                     const fxCount = countActiveSlots(fxConfigs[trk.id]);
+                    const startOff = clampOffsetSec(trk.startOffsetSec);
+                    const clip = clampNonDestructiveClip(trk);
+                    const panVal = clampPan(trk.pan);
+                    const localPlay = playheadSec - startOff;
                     const pctPlayhead =
-                      trk.durationSec > 0
-                        ? Math.min(
-                            100,
-                            ((trk.loop ? playheadSec % trk.durationSec : playheadSec) /
-                              trk.durationSec) *
-                              100
+                      clip.effectiveDurationSec > 0
+                        ? Math.max(
+                            0,
+                            Math.min(
+                              100,
+                              ((trk.loop && localPlay >= 0
+                                ? localPlay % clip.effectiveDurationSec
+                                : localPlay) /
+                                clip.effectiveDurationSec) *
+                                100
+                            )
                           )
                         : 0;
                     return (
                       <div
                         key={trk.id}
                         onClick={() => setSelectedTarget(trk.id)}
-                        className={`p-4 grid grid-cols-1 md:grid-cols-[260px_1fr] gap-4 items-center cursor-pointer transition-colors ${
+                        className={`p-4 grid grid-cols-1 md:grid-cols-[290px_1fr] gap-4 items-center cursor-pointer transition-colors ${
                           isSel ? 'bg-blue-600/10' : 'hover:bg-slate-900/40'
                         }`}
                       >
@@ -805,12 +1077,12 @@ export function MiniDawView({
                             >
                               {trk.name}
                             </span>
-                            <div className="flex items-center gap-2 shrink-0 text-[11px] font-mono tabular-nums">
+                            <div className="flex items-center gap-1.5 shrink-0 text-[11px] font-mono tabular-nums">
                               <span className={fxCount > 0 ? 'text-emerald-400' : 'text-slate-500'}>
                                 {fxCount}/4 FX
                               </span>
                               <span className="text-slate-500">
-                                {formatTimeTenths(trk.durationSec)}
+                                {formatTimeTenths(clip.effectiveDurationSec)}
                               </span>
                             </div>
                           </div>
@@ -867,10 +1139,32 @@ export function MiniDawView({
                               className="studio-slider flex-1 ml-1"
                             />
 
+                            {onReorderTrack && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={idx === 0}
+                                  onClick={() => onReorderTrack(trk.id, 'up')}
+                                  title="Subir pista"
+                                  className="p-1 text-slate-400 hover:text-white disabled:opacity-30"
+                                >
+                                  <ArrowUp className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === tracks.length - 1}
+                                  onClick={() => onReorderTrack(trk.id, 'down')}
+                                  title="Bajar pista"
+                                  className="p-1 text-slate-400 hover:text-white disabled:opacity-30"
+                                >
+                                  <ArrowDown className="w-3 h-3" />
+                                </button>
+                              </>
+                            )}
                             <button
                               type="button"
                               onClick={() => handleDownloadWav(trk)}
-                              title="Descargar en WAV para Cubase 5"
+                              title="Descargar toma original en WAV"
                               className="p-1 text-slate-400 hover:text-blue-300"
                             >
                               <Download className="w-3.5 h-3.5" />
@@ -884,6 +1178,115 @@ export function MiniDawView({
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </div>
+
+                          {/* Pan + Non-destructive clip placement & trim */}
+                          <div
+                            className="grid grid-cols-[1fr_54px_54px_54px] gap-1.5 items-center text-[10px] text-slate-400"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <label className="flex items-center gap-1 min-w-0">
+                              <span className="shrink-0">Pan</span>
+                              <input
+                                type="range"
+                                min={-1}
+                                max={1}
+                                step={0.05}
+                                value={panVal}
+                                onChange={(e) =>
+                                  onUpdateTrack(trk.id, { pan: parseFloat(e.target.value) })
+                                }
+                                aria-label={`Panorama de ${trk.name}`}
+                                className="studio-slider flex-1"
+                              />
+                              <span className="font-mono text-slate-300 w-6 text-right shrink-0">
+                                {Math.abs(panVal) < 0.05
+                                  ? 'C'
+                                  : panVal < 0
+                                    ? `L${Math.round(Math.abs(panVal) * 10)}`
+                                    : `R${Math.round(panVal * 10)}`}
+                              </span>
+                            </label>
+                            <label className="flex flex-col gap-0.5">
+                              <span>Pos(s)</span>
+                              <input
+                                type="number"
+                                min={0}
+                                step={0.1}
+                                value={startOff}
+                                onChange={(e) =>
+                                  onUpdateTrack(trk.id, {
+                                    startOffsetSec: clampOffsetSec(parseFloat(e.target.value)),
+                                  })
+                                }
+                                className="px-1 py-0.5 bg-[#090D14] border border-slate-700 rounded font-mono text-slate-200"
+                              />
+                            </label>
+                            <label className="flex flex-col gap-0.5">
+                              <span>In(s)</span>
+                              <input
+                                type="number"
+                                min={0}
+                                max={Math.max(0, trk.durationSec - 0.05)}
+                                step={0.1}
+                                value={clip.clipInSec}
+                                onChange={(e) => {
+                                  const next = clampNonDestructiveClip({
+                                    durationSec: trk.durationSec,
+                                    clipInSec: parseFloat(e.target.value),
+                                    clipOutSec: clip.clipOutSec,
+                                  });
+                                  onUpdateTrack(trk.id, {
+                                    clipInSec: next.clipInSec,
+                                    clipOutSec: next.clipOutSec,
+                                  });
+                                }}
+                                className="px-1 py-0.5 bg-[#090D14] border border-slate-700 rounded font-mono text-slate-200"
+                              />
+                            </label>
+                            <label className="flex flex-col gap-0.5">
+                              <span>Out(s)</span>
+                              <input
+                                type="number"
+                                min={0.05}
+                                max={trk.durationSec}
+                                step={0.1}
+                                value={clip.clipOutSec}
+                                onChange={(e) => {
+                                  const next = clampNonDestructiveClip({
+                                    durationSec: trk.durationSec,
+                                    clipInSec: clip.clipInSec,
+                                    clipOutSec: parseFloat(e.target.value),
+                                  });
+                                  onUpdateTrack(trk.id, {
+                                    clipInSec: next.clipInSec,
+                                    clipOutSec: next.clipOutSec,
+                                  });
+                                }}
+                                className="px-1 py-0.5 bg-[#090D14] border border-slate-700 rounded font-mono text-slate-200"
+                              />
+                            </label>
+                          </div>
+
+                          {trk.missingSource && (
+                            <div
+                              className="flex items-center justify-between gap-2 text-[10px] text-amber-300 bg-amber-950/40 border border-amber-700/50 rounded px-2 py-1"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <span className="truncate">
+                                Archivo pendiente: {trk.sourceFileRef || 'sin referencia'}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRelinkTrackId(trk.id);
+                                  relinkInputRef.current?.click();
+                                }}
+                                className="font-semibold text-amber-200 hover:text-white shrink-0"
+                              >
+                                Revincular
+                              </button>
+                            </div>
+                          )}
                         </div>
 
                         <div
@@ -895,7 +1298,7 @@ export function MiniDawView({
                               0,
                               Math.min(1, (e.clientX - rect.left) / rect.width)
                             );
-                            const nextPos = ratio * trk.durationSec;
+                            const nextPos = startOff + ratio * clip.effectiveDurationSec;
                             setPlayheadSec(nextPos);
                             if (isPlaying) audioEngine.playTracks(tracks, nextPos);
                           }}
@@ -903,11 +1306,15 @@ export function MiniDawView({
                             isSel ? 'border-blue-500/70' : 'border-slate-800/90'
                           }`}
                         >
-                          {trk.peaks.map((pk, idx) => (
+                          {trk.peaks.map((pk, barIdx) => (
                             <div
-                              key={idx}
+                              key={barIdx}
                               className={`flex-1 rounded-xs ${
-                                trk.muted ? 'bg-slate-700/60' : 'bg-blue-500/75'
+                                trk.missingSource
+                                  ? 'bg-amber-700/40'
+                                  : trk.muted
+                                    ? 'bg-slate-700/60'
+                                    : 'bg-blue-500/75'
                               }`}
                               style={{ height: `${Math.max(10, Math.round(pk * 92))}%` }}
                             />

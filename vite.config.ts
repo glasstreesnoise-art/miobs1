@@ -28,6 +28,11 @@ export default defineConfig(() => {
         },
       },
     ],
+    clearScreen: false,
+    envPrefix: ['VITE_', 'TAURI_ENV_'],
+    build: {
+      target: 'es2022',
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

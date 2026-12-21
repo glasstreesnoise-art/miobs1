@@ -1,4 +1,15 @@
-import { Check, Cpu, Download, Monitor, RefreshCw, Sliders } from 'lucide-react';
+import {
+  Check,
+  Cpu,
+  Download,
+  FolderOpen,
+  Monitor,
+  RefreshCw,
+  Save,
+  Shield,
+  Sliders,
+} from 'lucide-react';
+import { useRef, type ChangeEvent } from 'react';
 import type {
   AdaptiveProfile,
   EnvironmentOverrides,
@@ -6,6 +17,11 @@ import type {
   HardwareProbeResult,
   UsageGoal,
 } from '../types/studio';
+import {
+  validateProjectPayload,
+  type KadroProjectFile,
+  type SecretStorageStatus,
+} from '../utils/desktopBridge';
 import { buildObsBasicIni } from '../utils/hardwareProbe';
 
 interface Win10WizardProps {
@@ -16,6 +32,15 @@ interface Win10WizardProps {
   onChangeOverrides: (patch: Partial<EnvironmentOverrides>) => void;
   onReprobe: () => void;
   onApplyToStudio: () => void;
+  isDesktop?: boolean;
+  recordingsDir?: string | null;
+  secretStatus?: SecretStorageStatus | null;
+  desktopNotice?: string | null;
+  onSelectRecordingsDir?: () => void;
+  onSaveProject?: () => void;
+  onOpenProjectDesktop?: () => void;
+  onImportProject?: (project: KadroProjectFile, fileName: string) => void;
+  onDesktopNotice?: (message: string | null) => void;
 }
 
 const GOAL_OPTIONS: { id: UsageGoal; title: string; desc: string }[] = [
@@ -56,7 +81,18 @@ export function Win10Wizard({
   onChangeOverrides,
   onReprobe,
   onApplyToStudio,
+  isDesktop = false,
+  recordingsDir = null,
+  secretStatus = null,
+  desktopNotice = null,
+  onSelectRecordingsDir,
+  onSaveProject,
+  onOpenProjectDesktop,
+  onImportProject,
+  onDesktopNotice,
 }: Win10WizardProps) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   const handleDownloadObsIni = () => {
     const iniContent = buildObsBasicIni(profile);
     const blob = new Blob([iniContent], { type: 'text/plain;charset=utf-8' });
@@ -65,7 +101,30 @@ export function Win10Wizard({
     a.href = url;
     a.download = 'basic.ini';
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleOpenProjectClick = () => {
+    if (isDesktop && onOpenProjectDesktop) {
+      onOpenProjectDesktop();
+      return;
+    }
+    fileInputRef.current?.click();
+  };
+
+  const handleBrowserProjectFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onImportProject) return;
+    try {
+      const raw = await file.text();
+      const validated = validateProjectPayload(raw);
+      onImportProject(validated, file.name);
+    } catch (err) {
+      onDesktopNotice?.(
+        err instanceof Error ? err.message : 'El archivo seleccionado no es un proyecto válido.'
+      );
+    }
   };
 
   return (
@@ -176,6 +235,7 @@ export function Win10Wizard({
                     gpuVendor: 'intel',
                     ecoMode: true,
                     ecoResolution: '540p',
+                    preferredFps: undefined,
                     minimalUiWhileRecording: true,
                   })
                 }
@@ -337,7 +397,9 @@ export function Win10Wizard({
                       <span className="text-slate-400">Resolución en Modo Eco:</span>
                       <button
                         type="button"
-                        onClick={() => onChangeOverrides({ ecoResolution: '720p' })}
+                        onClick={() =>
+                          onChangeOverrides({ ecoResolution: '720p', preferredFps: undefined })
+                        }
                         className={`px-2.5 py-1 rounded border font-mono transition-colors ${
                           overrides.ecoResolution === '720p'
                             ? 'bg-blue-600/20 border-blue-500 text-white'
@@ -348,7 +410,9 @@ export function Win10Wizard({
                       </button>
                       <button
                         type="button"
-                        onClick={() => onChangeOverrides({ ecoResolution: '540p' })}
+                        onClick={() =>
+                          onChangeOverrides({ ecoResolution: '540p', preferredFps: undefined })
+                        }
                         className={`px-2.5 py-1 rounded border font-mono transition-colors ${
                           overrides.ecoResolution === '540p'
                             ? 'bg-blue-600/20 border-blue-500 text-white'
@@ -397,13 +461,15 @@ export function Win10Wizard({
                     value={overrides.sampleRateHz}
                     onChange={(e) =>
                       onChangeOverrides({
-                        sampleRateHz: parseInt(e.target.value, 10) as 44100 | 48000,
+                        sampleRateHz: parseInt(e.target.value, 10),
                       })
                     }
                     className="w-full px-3 py-2 text-xs bg-[#0E131D] border border-slate-700 rounded-md text-slate-100 focus:outline-none focus:border-blue-500"
                   >
-                    <option value={44100}>44.1 kHz (predeterminado Cubase 5)</option>
+                    <option value={0}>Automática (nativa del dispositivo)</option>
+                    <option value={44100}>44.1 kHz (estándar música / Cubase 5)</option>
                     <option value={48000}>48.0 kHz (estándar video / DVD)</option>
+                    <option value={96000}>96.0 kHz (si tu placa lo admite)</option>
                   </select>
                 </div>
 
@@ -468,7 +534,10 @@ export function Win10Wizard({
               <div className="flex justify-between">
                 <span className="text-slate-400">Muestreo / Audio</span>
                 <span className="font-mono tabular-nums text-slate-100">
-                  {(profile.sampleRateHz / 1000).toFixed(1)} kHz · {profile.audioBitrateKbps} kbps
+                  {profile.sampleRateHz > 0
+                    ? `${(profile.sampleRateHz / 1000).toFixed(1)} kHz`
+                    : 'Auto (nativa)'}{' '}
+                  · {profile.audioBitrateKbps} kbps
                 </span>
               </div>
             </div>
@@ -519,6 +588,90 @@ export function Win10Wizard({
             </div>
           </div>
         </div>
+
+        {/* Compact desktop storage & portable project section */}
+        <section
+          aria-label="Almacenamiento de escritorio y proyecto"
+          className="border border-slate-800/90 bg-[#0E131D] rounded-lg p-5 space-y-4"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/70 pb-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-100">
+                Almacenamiento de escritorio y proyecto
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Entorno actual:{' '}
+                <span className="text-slate-200 font-medium">
+                  {isDesktop ? 'Aplicación de escritorio (Tauri 2)' : 'Navegador web'}
+                </span>
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {onSaveProject && (
+                <button
+                  type="button"
+                  onClick={onSaveProject}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 rounded-md transition-colors"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Guardar proyecto</span>
+                </button>
+              )}
+              {(onOpenProjectDesktop || onImportProject) && (
+                <button
+                  type="button"
+                  onClick={handleOpenProjectClick}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 rounded-md transition-colors"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>Abrir proyecto</span>
+                </button>
+              )}
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={(e) => void handleBrowserProjectFile(e)}
+                className="hidden"
+              />
+            </div>
+          </div>
+
+          {isDesktop && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+              <div className="min-w-0">
+                <div className="text-slate-400">Carpeta de grabaciones configurada</div>
+                <div className="font-mono text-slate-200 truncate mt-0.5" title={recordingsDir || ''}>
+                  {recordingsDir || 'Sin configurar'}
+                </div>
+              </div>
+              {onSelectRecordingsDir && (
+                <button
+                  type="button"
+                  onClick={onSelectRecordingsDir}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-200 rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>Elegir carpeta</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {desktopNotice && (
+            <p className="text-xs text-slate-200 bg-slate-800/70 border border-slate-700 rounded-md px-3 py-2 font-mono break-all">
+              {desktopNotice}
+            </p>
+          )}
+
+          <div className="flex items-start gap-2 text-[11px] text-slate-400 leading-relaxed">
+            <Shield className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
+            <span>
+              {secretStatus?.note ||
+                'La protección de claves de transmisión mediante Windows DPAPI está preparada como estructura y se habilitará en una etapa posterior. Esta versión no almacena claves en texto plano.'}
+            </span>
+          </div>
+        </section>
       </div>
     </div>
   );

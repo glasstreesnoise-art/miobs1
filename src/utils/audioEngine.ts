@@ -1,8 +1,10 @@
 // Low-overhead Web Audio API engine with per-channel & per-track 4-slot DSP insert chains,
-// dedicated Master bus with 4 insert slots, multitrack playback, and virtual instruments
+// separated Record Master / Monitor Master buses (feedback-safe), adaptable sample rate
+// renegotiation, multitrack playback, and virtual instruments.
 
 import type {
   AudioChannelId,
+  AudioNegotiationResult,
   ChannelFxConfig,
   DawTrackMeta,
   FxTargetId,
@@ -11,6 +13,21 @@ import type {
   VstSlotType,
 } from '../types/studio';
 import { createDefaultFxConfig, extractWaveformPeaks } from './audioEffects';
+import {
+  clampNonDestructiveClip,
+  clampOffsetSec,
+  clampPan,
+  encodeStereoPcmToWavBytes,
+  mixTracksOffline,
+  type OfflineMixResult,
+} from './dawEngine';
+
+export type AudioContextConstructor = new (options?: AudioContextOptions) => AudioContext;
+
+export interface AudioEngineOptions {
+  audioContextCtor?: AudioContextConstructor;
+  initialSampleRateHz?: number;
+}
 
 interface RawBusNodes {
   source: MediaStreamAudioSourceNode | null;
@@ -30,6 +47,7 @@ interface CompiledSlot {
 interface FxChannelStrip {
   input: GainNode;
   fxOut: GainNode;
+  panNode: StereoPannerNode | null;
   faderGain: GainNode;
   monitorGain: GainNode;
   analyser: AnalyserNode;
@@ -59,13 +77,116 @@ function slotTopologyKey(slots: VstSlotState[]): string {
   return slots.map((s) => (s.enabled ? s.type : 'off')).join('|');
 }
 
+function safeDisconnect(node: AudioNode | null | undefined) {
+  if (!node) return;
+  try {
+    node.disconnect();
+  } catch {
+    // ignore already disconnected nodes
+  }
+}
+
+function isLiveInputChannel(targetId: FxTargetId): boolean {
+  return targetId === 'mic' || targetId === 'daw' || targetId === 'desktop';
+}
+
+function isPlaybackChannel(targetId: FxTargetId): boolean {
+  return targetId !== 'master' && !isLiveInputChannel(targetId);
+}
+
+/**
+ * Inspects a captured MediaStreamTrack to compare its real capabilities/settings
+ * against the requested sample rate without assuming 44.1 / 48 kHz.
+ */
+export function inspectAudioTrackCapabilities(
+  track: MediaStreamTrack,
+  requestedSampleRateHz: number | null
+): {
+  actualSampleRateHz?: number;
+  deviceCapabilities?: AudioNegotiationResult['deviceCapabilities'];
+  warning: string | null;
+} {
+  const settings = typeof track.getSettings === 'function' ? track.getSettings() : {};
+  const rawCaps =
+    typeof track.getCapabilities === 'function'
+      ? (track.getCapabilities() as {
+          sampleRate?: { min?: number; max?: number };
+          channelCount?: { min?: number; max?: number };
+          sampleSize?: { min?: number; max?: number };
+        })
+      : undefined;
+
+  const actualSampleRateHz =
+    typeof settings.sampleRate === 'number' && settings.sampleRate > 0
+      ? settings.sampleRate
+      : undefined;
+
+  const deviceCapabilities = rawCaps
+    ? {
+        sampleRate: rawCaps.sampleRate,
+        channelCount: rawCaps.channelCount,
+        sampleSize: rawCaps.sampleSize,
+      }
+    : undefined;
+
+  if (requestedSampleRateHz && requestedSampleRateHz > 0) {
+    const capMin = rawCaps?.sampleRate?.min;
+    const capMax = rawCaps?.sampleRate?.max;
+    if (
+      (typeof capMin === 'number' && requestedSampleRateHz < capMin) ||
+      (typeof capMax === 'number' && requestedSampleRateHz > capMax)
+    ) {
+      const suggestion = actualSampleRateHz
+        ? `${actualSampleRateHz} Hz`
+        : `${capMin ?? ''}–${capMax ?? ''} Hz`;
+      return {
+        actualSampleRateHz,
+        deviceCapabilities,
+        warning: `El dispositivo no admite ${requestedSampleRateHz} Hz (rango compatible: ${suggestion}).`,
+      };
+    }
+
+    if (actualSampleRateHz && actualSampleRateHz !== requestedSampleRateHz) {
+      return {
+        actualSampleRateHz,
+        deviceCapabilities,
+        warning: `El dispositivo entregó ${actualSampleRateHz} Hz en lugar de ${requestedSampleRateHz} Hz. Puedes usar ${actualSampleRateHz} Hz o ajustar la placa en Windows (mmsys.cpl).`,
+      };
+    }
+  }
+
+  return {
+    actualSampleRateHz,
+    deviceCapabilities,
+    warning: null,
+  };
+}
+
 export class StudioAudioEngine {
   private ctx: AudioContext | null = null;
   private dest: MediaStreamAudioDestinationNode | null = null;
-  private safeSpeakerBus: GainNode | null = null;
+
+  // Separated monitoring graph (isolated from recording `dest` and live feedback-safe)
+  private directMonitorBus: GainNode | null = null;
+  private directMonitorGate: GainNode | null = null;
+  private monitorMasterInput: GainNode | null = null;
+  private monitorMasterFxOut: GainNode | null = null;
+  private masterMonitorGate: GainNode | null = null;
+  private monitorVolumeGain: GainNode | null = null;
+  private monitorMasterCompiledSlots: CompiledSlot[] = [];
+  private monitorMasterTopologyKey = 'off|off|off|off';
+
+  // Silent keep-alive source ensures MediaStreamDestination emits valid frames even when idle
+  private keepAliveSource: ConstantSourceNode | null = null;
+  private keepAliveGain: GainNode | null = null;
+
   private sharedReverbBuffer: AudioBuffer | null = null;
 
-  private currentSampleRate: number = 44100;
+  // null = automatic / native device sample rate
+  private requestedSampleRateHz: number | null = 44100;
+  private readonly audioContextCtor?: AudioContextConstructor;
+  private rebuildPromise: Promise<AudioNegotiationResult> | null = null;
+
   private readonly fftSize = 128;
   private readonly levelBuffer = new Uint8Array(128);
 
@@ -76,11 +197,7 @@ export class StudioAudioEngine {
     desktop: { source: null, stream: null, ownsStream: false },
   };
 
-  // Desktop clean bus (screen capture audio)
-  private desktopGain: GainNode | null = null;
-  private desktopAnalyser: AnalyserNode | null = null;
-
-  // Individual 4-slot DSP strips keyed by FxTargetId ('mic', 'daw', 'synth', 'master', or track.id)
+  // Individual 4-slot DSP strips keyed by FxTargetId ('mic', 'daw', 'desktop', 'synth', 'master', or track.id)
   private strips = new Map<FxTargetId, FxChannelStrip>();
   private fxConfigs = new Map<FxTargetId, ChannelFxConfig>();
   private busFaderLevels = new Map<FxTargetId, { volume: number; muted: boolean }>();
@@ -88,49 +205,313 @@ export class StudioAudioEngine {
   // Multitrack buffers & playback instances
   private trackBuffers = new Map<string, AudioBuffer>();
   private playingSources = new Map<string, PlayingTrackInstance>();
+  private lastTracksSnapshot: DawTrackMeta[] = [];
   private isPlayingTracks = false;
   private playbackStartCtxTime = 0;
   private playbackOffsetSec = 0;
 
-  // Active synth voices (capped to 6 for Intel Core i3 safety)
+  // Active synth voices (capped to 6 for Intel Core i3 safety) & pending cleanup timers
   private activeVoices: { stop: () => void }[] = [];
+  private cleanupTimers = new Set<ReturnType<typeof setTimeout>>();
 
-  constructor() {
+  constructor(options?: AudioEngineOptions) {
+    this.audioContextCtor = options?.audioContextCtor;
+    if (options?.initialSampleRateHz !== undefined) {
+      this.requestedSampleRateHz =
+        options.initialSampleRateHz > 0 ? options.initialSampleRateHz : null;
+    }
+
+    // Live inputs & desktop default to monitorEnabled=false to prevent feedback/echo
     this.fxConfigs.set('mic', createDefaultFxConfig(false));
     this.fxConfigs.set('daw', createDefaultFxConfig(false));
+    this.fxConfigs.set('desktop', createDefaultFxConfig(false));
     this.fxConfigs.set('synth', createDefaultFxConfig(true));
     this.fxConfigs.set('master', createDefaultFxConfig(false));
   }
 
-  public setSampleRate(sampleRateHz: 44100 | 48000) {
-    this.currentSampleRate = sampleRateHz;
+  private resolveAudioContextCtor(): AudioContextConstructor {
+    if (this.audioContextCtor) return this.audioContextCtor;
+    if (typeof window !== 'undefined') {
+      const ctor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: AudioContextConstructor }).webkitAudioContext;
+      if (ctor) return ctor;
+    }
+    throw new Error('AudioContext no está disponible en este entorno.');
+  }
+
+  public getActualSampleRate(): number | null {
+    return this.ctx ? this.ctx.sampleRate : null;
+  }
+
+  public getRequestedSampleRate(): number | null {
+    return this.requestedSampleRateHz;
+  }
+
+  public hasContext(): boolean {
+    return this.ctx !== null;
+  }
+
+  /**
+   * Adapts the audio engine sample rate. Pass 0 (or <= 0) for automatic/device native rate.
+   * Rebuilds the Web Audio graph cleanly if an AudioContext is already active, without
+   * stopping live MediaStream tracks or losing FX / fader / track buffer state.
+   */
+  public async setSampleRate(sampleRateHz: number): Promise<AudioNegotiationResult> {
+    const normalizedRequested =
+      Number.isFinite(sampleRateHz) && sampleRateHz > 0 ? Math.round(sampleRateHz) : null;
+
+    if (this.rebuildPromise) {
+      await this.rebuildPromise;
+    }
+
+    // Lazy: if context has not been created yet, simply store preference
+    if (!this.ctx) {
+      this.requestedSampleRateHz = normalizedRequested;
+      return {
+        requestedSampleRateHz: normalizedRequested,
+        actualSampleRateHz: normalizedRequested ?? 0,
+        matched: true,
+        rebuilt: false,
+        warning: null,
+      };
+    }
+
+    // No rebuild needed if active context already matches requested explicit rate
+    if (normalizedRequested !== null && this.ctx.sampleRate === normalizedRequested) {
+      this.requestedSampleRateHz = normalizedRequested;
+      return {
+        requestedSampleRateHz: normalizedRequested,
+        actualSampleRateHz: this.ctx.sampleRate,
+        matched: true,
+        rebuilt: false,
+        warning: null,
+      };
+    }
+
+    // If auto mode requested and context already exists with same preference, keep running
+    if (normalizedRequested === null && this.requestedSampleRateHz === null) {
+      return {
+        requestedSampleRateHz: null,
+        actualSampleRateHz: this.ctx.sampleRate,
+        matched: true,
+        rebuilt: false,
+        warning: null,
+      };
+    }
+
+    this.requestedSampleRateHz = normalizedRequested;
+    const task = this.rebuildContext(normalizedRequested);
+    this.rebuildPromise = task;
+    try {
+      return await task;
+    } finally {
+      this.rebuildPromise = null;
+    }
+  }
+
+  private async rebuildContext(
+    requestedHz: number | null
+  ): Promise<AudioNegotiationResult> {
+    // 1. Snapshot runtime state without stopping live hardware streams
+    const wasPlaying = this.isPlayingTracks;
+    const resumePos = this.getTransportPosition();
+    const tracksSnapshot = [...this.lastTracksSnapshot];
+    const savedStreams: Partial<
+      Record<
+        AudioChannelId,
+        { stream: MediaStream; ownsStream: boolean; volume: number; muted: boolean }
+      >
+    > = {};
+
+    (['mic', 'daw', 'desktop'] as AudioChannelId[]).forEach((ch) => {
+      const bus = this.rawSources[ch];
+      if (bus.stream && bus.source) {
+        const level = this.busFaderLevels.get(ch) || { volume: 1, muted: false };
+        savedStreams[ch] = {
+          stream: bus.stream,
+          ownsStream: bus.ownsStream,
+          volume: level.volume,
+          muted: level.muted,
+        };
+      }
+      safeDisconnect(bus.source);
+      this.rawSources[ch] = { source: null, stream: null, ownsStream: false };
+    });
+
+    // 2. Stop playback sources, synth voices, and timers cleanly
+    this.stopAllTrackSources();
+    this.isPlayingTracks = false;
+    this.stopAllVoicesAndTimers();
+
+    // 3. Tear down old graph nodes & close previous AudioContext
+    this.teardownGraphNodes();
+    const oldCtx = this.ctx;
+    this.ctx = null;
+    if (oldCtx && oldCtx.state !== 'closed') {
+      try {
+        await oldCtx.close();
+      } catch {
+        // ignore close error
+      }
+    }
+
+    // 4. Create new AudioContext with fallback if requested sample rate is unsupported
+    const AudioCtx = this.resolveAudioContextCtor();
+    let newCtx: AudioContext;
+    let fallbackUsed = false;
+    let warning: string | null = null;
+
+    if (requestedHz !== null) {
+      try {
+        newCtx = new AudioCtx({
+          sampleRate: requestedHz,
+          latencyHint: 'playback',
+        });
+      } catch {
+        fallbackUsed = true;
+        newCtx = new AudioCtx({ latencyHint: 'playback' });
+        warning = `El dispositivo o navegador no admite ${requestedHz} Hz. Se usó la frecuencia compatible ${newCtx.sampleRate} Hz.`;
+      }
+    } else {
+      newCtx = new AudioCtx({ latencyHint: 'playback' });
+    }
+
+    this.initContextGraph(newCtx);
+
+    const actualHz = newCtx.sampleRate;
+    const matched = requestedHz === null ? true : !fallbackUsed && actualHz === requestedHz;
+    if (!matched && !warning && requestedHz !== null) {
+      warning = `Se solicitó ${requestedHz} Hz, pero el sistema negoció ${actualHz} Hz. Ajusta la frecuencia en Windows (mmsys.cpl) o usa ${actualHz} Hz.`;
+    }
+
+    // 5. Ensure master strip and re-create strips for active tracks & saved streams
+    this.ensureStrip('master');
+    if (this.fxConfigs.get('synth')) {
+      this.ensureStrip('synth');
+    }
+    this.trackBuffers.forEach((_buf, trackId) => {
+      this.ensureStrip(trackId);
+    });
+
+    (['mic', 'daw', 'desktop'] as AudioChannelId[]).forEach((ch) => {
+      const saved = savedStreams[ch];
+      if (!saved) return;
+      const attached = this.attachStream(ch, saved.stream, saved.volume, saved.muted, saved.ownsStream);
+      if (!attached && saved.ownsStream) {
+        saved.stream.getTracks().forEach((t) => t.stop());
+      }
+    });
+
+    // 6. Resume multitrack playback if it was running
+    if (wasPlaying && tracksSnapshot.length > 0) {
+      this.playTracks(tracksSnapshot, resumePos);
+    }
+
+    return {
+      requestedSampleRateHz: requestedHz,
+      actualSampleRateHz: actualHz,
+      matched,
+      rebuilt: true,
+      warning,
+      fallbackSampleRateHz: matched ? undefined : actualHz,
+    };
+  }
+
+  private initContextGraph(ctx: AudioContext) {
+    this.ctx = ctx;
+    this.sharedReverbBuffer = null;
+
+    this.dest = ctx.createMediaStreamDestination();
+
+    // Separated monitoring bus: direct (bypass Master FX) vs mirrored Master FX
+    const masterCfg = this.fxConfigs.get('master');
+    const masterMonitorOn = Boolean(masterCfg?.monitorEnabled);
+    const masterVolState = this.busFaderLevels.get('master') || { volume: 1, muted: false };
+
+    this.directMonitorBus = ctx.createGain();
+    this.directMonitorGate = ctx.createGain();
+    this.monitorMasterInput = ctx.createGain();
+    this.monitorMasterFxOut = ctx.createGain();
+    this.masterMonitorGate = ctx.createGain();
+    this.monitorVolumeGain = ctx.createGain();
+
+    this.directMonitorGate.gain.value = masterMonitorOn ? 0 : 1;
+    this.masterMonitorGate.gain.value = masterMonitorOn ? 1 : 0;
+    this.monitorVolumeGain.gain.value = masterVolState.muted ? 0 : masterVolState.volume;
+
+    this.directMonitorBus.connect(this.directMonitorGate);
+    this.directMonitorGate.connect(this.monitorVolumeGain);
+
+    this.monitorMasterInput.connect(this.monitorMasterFxOut);
+    this.monitorMasterFxOut.connect(this.masterMonitorGate);
+    this.masterMonitorGate.connect(this.monitorVolumeGain);
+
+    this.monitorVolumeGain.connect(ctx.destination);
+    this.monitorMasterCompiledSlots = [];
+    this.monitorMasterTopologyKey = 'off|off|off|off';
+
+    // Zero-amplitude keep-alive so recording MediaStream stays clocked even with no active inputs
+    if (typeof ctx.createConstantSource === 'function') {
+      try {
+        const keepAlive = ctx.createConstantSource();
+        keepAlive.offset.value = 0;
+        const keepGain = ctx.createGain();
+        keepGain.gain.value = 0;
+        keepAlive.connect(keepGain);
+        keepGain.connect(this.dest);
+        keepAlive.start(0);
+        this.keepAliveSource = keepAlive;
+        this.keepAliveGain = keepGain;
+      } catch {
+        // ignore if unsupported in mock/legacy context
+      }
+    }
   }
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx({
-        sampleRate: this.currentSampleRate,
-        latencyHint: 'playback',
-      });
-      this.dest = this.ctx.createMediaStreamDestination();
-      this.safeSpeakerBus = this.ctx.createGain();
-      const masterCfg = this.fxConfigs.get('master');
-      this.safeSpeakerBus.gain.value = masterCfg?.monitorEnabled ? 0 : 1;
-      this.safeSpeakerBus.connect(this.ctx.destination);
+      const AudioCtx = this.resolveAudioContextCtor();
+      let newCtx: AudioContext;
+      if (this.requestedSampleRateHz !== null) {
+        try {
+          newCtx = new AudioCtx({
+            sampleRate: this.requestedSampleRateHz,
+            latencyHint: 'playback',
+          });
+        } catch {
+          newCtx = new AudioCtx({ latencyHint: 'playback' });
+        }
+      } else {
+        newCtx = new AudioCtx({ latencyHint: 'playback' });
+      }
+      this.initContextGraph(newCtx);
     }
-    if (this.ctx.state === 'suspended') {
+    if (this.ctx && this.ctx.state === 'suspended') {
       void this.ctx.resume();
     }
-    return this.ctx;
+    return this.ctx!;
+  }
+
+  public async ensureReadyForRecording(): Promise<MediaStream | null> {
+    const ctx = this.ensureContext();
+    this.ensureStrip('master');
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch {
+        // ignore autoplay restrictions
+      }
+    }
+    return this.dest ? this.dest.stream : null;
   }
 
   private ensureReverbBuffer(ctx: AudioContext): AudioBuffer {
-    if (this.sharedReverbBuffer) return this.sharedReverbBuffer;
+    if (this.sharedReverbBuffer && this.sharedReverbBuffer.sampleRate === ctx.sampleRate) {
+      return this.sharedReverbBuffer;
+    }
     const duration = 1.05;
-    const len = Math.floor(ctx.sampleRate * duration);
+    const len = Math.max(1, Math.floor(ctx.sampleRate * duration));
     const ir = ctx.createBuffer(2, len, ctx.sampleRate);
     for (let ch = 0; ch < 2; ch++) {
       const data = ir.getChannelData(ch);
@@ -176,14 +557,10 @@ export class StudioAudioEngine {
           high.gain.setTargetAtTime(s.eqHighDb, now, 0.015);
         },
         dispose: () => {
-          try {
-            hpf.disconnect();
-            low.disconnect();
-            mid.disconnect();
-            high.disconnect();
-          } catch {
-            // ignore
-          }
+          safeDisconnect(hpf);
+          safeDisconnect(low);
+          safeDisconnect(mid);
+          safeDisconnect(high);
         },
       };
       compiled.update(slot, ctx.currentTime);
@@ -209,11 +586,7 @@ export class StudioAudioEngine {
           comp.knee.setTargetAtTime(slot.type === 'limiter' ? 1 : 8, now, 0.015);
         },
         dispose: () => {
-          try {
-            comp.disconnect();
-          } catch {
-            // ignore
-          }
+          safeDisconnect(comp);
         },
       };
       compiled.update(slot, ctx.currentTime);
@@ -238,12 +611,8 @@ export class StudioAudioEngine {
           tone.gain.setTargetAtTime(s.eqHighDb, now, 0.015);
         },
         dispose: () => {
-          try {
-            shaper.disconnect();
-            tone.disconnect();
-          } catch {
-            // ignore
-          }
+          safeDisconnect(shaper);
+          safeDisconnect(tone);
         },
       };
       compiled.update(slot, ctx.currentTime);
@@ -280,16 +649,12 @@ export class StudioAudioEngine {
           fb.gain.setTargetAtTime(Math.max(0, Math.min(0.7, s.feedbackPct / 100)), now, 0.02);
         },
         dispose: () => {
-          try {
-            splitIn.disconnect();
-            dry.disconnect();
-            delay.disconnect();
-            fb.disconnect();
-            wet.disconnect();
-            mergeOut.disconnect();
-          } catch {
-            // ignore
-          }
+          safeDisconnect(splitIn);
+          safeDisconnect(dry);
+          safeDisconnect(delay);
+          safeDisconnect(fb);
+          safeDisconnect(wet);
+          safeDisconnect(mergeOut);
         },
       };
       compiled.update(slot, ctx.currentTime);
@@ -320,15 +685,11 @@ export class StudioAudioEngine {
           wet.gain.setTargetAtTime(Math.max(0, Math.min(0.75, s.amountPct / 100)), now, 0.02);
         },
         dispose: () => {
-          try {
-            splitIn.disconnect();
-            dry.disconnect();
-            conv.disconnect();
-            wet.disconnect();
-            mergeOut.disconnect();
-          } catch {
-            // ignore
-          }
+          safeDisconnect(splitIn);
+          safeDisconnect(dry);
+          safeDisconnect(conv);
+          safeDisconnect(wet);
+          safeDisconnect(mergeOut);
         },
       };
       compiled.update(slot, ctx.currentTime);
@@ -338,42 +699,83 @@ export class StudioAudioEngine {
     return null;
   }
 
-  private wireStripSlots(ctx: AudioContext, strip: FxChannelStrip, cfg: ChannelFxConfig) {
-    const newKey = slotTopologyKey(cfg.slots);
+  private wireNodeChain(
+    ctx: AudioContext,
+    inputNode: AudioNode,
+    outputNode: AudioNode,
+    prevSlots: CompiledSlot[],
+    prevKey: string,
+    cfgSlots: VstSlotState[]
+  ): { compiledSlots: CompiledSlot[]; topologyKey: string } {
+    const newKey = slotTopologyKey(cfgSlots);
     const now = ctx.currentTime;
 
-    if (strip.topologyKey === newKey) {
-      // Same node topology -> smooth param update without audio glitch
+    if (prevKey === newKey) {
       let activeIdx = 0;
-      for (const s of cfg.slots) {
+      for (const s of cfgSlots) {
         if (s.enabled && s.type !== 'none') {
-          strip.compiledSlots[activeIdx]?.update(s, now);
+          prevSlots[activeIdx]?.update(s, now);
           activeIdx += 1;
         }
       }
-      return;
+      return { compiledSlots: prevSlots, topologyKey: newKey };
     }
 
-    // Topology changed: cleanly disconnect old slots and rewire active ones
-    try {
-      strip.input.disconnect();
-    } catch {
-      // ignore
-    }
-    strip.compiledSlots.forEach((c) => c.dispose());
-    strip.compiledSlots = [];
+    safeDisconnect(inputNode);
+    prevSlots.forEach((c) => c.dispose());
+    const nextSlots: CompiledSlot[] = [];
 
-    let prevNode: AudioNode = strip.input;
-    for (const slot of cfg.slots) {
+    let prevNode: AudioNode = inputNode;
+    for (const slot of cfgSlots) {
       const compiled = this.buildCompiledSlot(ctx, slot);
       if (compiled) {
         prevNode.connect(compiled.input);
         prevNode = compiled.output;
-        strip.compiledSlots.push(compiled);
+        nextSlots.push(compiled);
       }
     }
-    prevNode.connect(strip.fxOut);
-    strip.topologyKey = newKey;
+    prevNode.connect(outputNode);
+    return { compiledSlots: nextSlots, topologyKey: newKey };
+  }
+
+  private wireStripSlots(ctx: AudioContext, strip: FxChannelStrip, cfg: ChannelFxConfig) {
+    const result = this.wireNodeChain(
+      ctx,
+      strip.input,
+      strip.fxOut,
+      strip.compiledSlots,
+      strip.topologyKey,
+      cfg.slots
+    );
+    strip.compiledSlots = result.compiledSlots;
+    strip.topologyKey = result.topologyKey;
+  }
+
+  private syncMonitorMasterSlots(ctx: AudioContext, masterCfg: ChannelFxConfig) {
+    if (!this.monitorMasterInput || !this.monitorMasterFxOut) return;
+
+    if (!masterCfg.monitorEnabled) {
+      // Bypass and dispose mirrored slots while Master monitoring is off (0 extra CPU)
+      if (this.monitorMasterTopologyKey !== 'off|off|off|off' || this.monitorMasterCompiledSlots.length > 0) {
+        safeDisconnect(this.monitorMasterInput);
+        this.monitorMasterCompiledSlots.forEach((c) => c.dispose());
+        this.monitorMasterCompiledSlots = [];
+        this.monitorMasterInput.connect(this.monitorMasterFxOut);
+        this.monitorMasterTopologyKey = 'off|off|off|off';
+      }
+      return;
+    }
+
+    const result = this.wireNodeChain(
+      ctx,
+      this.monitorMasterInput,
+      this.monitorMasterFxOut,
+      this.monitorMasterCompiledSlots,
+      this.monitorMasterTopologyKey,
+      masterCfg.slots
+    );
+    this.monitorMasterCompiledSlots = result.compiledSlots;
+    this.monitorMasterTopologyKey = result.topologyKey;
   }
 
   private ensureStrip(targetId: FxTargetId): FxChannelStrip {
@@ -394,8 +796,7 @@ export class StudioAudioEngine {
     analyser.smoothingTimeConstant = 0.65;
 
     const cfg =
-      this.fxConfigs.get(targetId) ||
-      createDefaultFxConfig(targetId === 'synth' || (targetId !== 'mic' && targetId !== 'daw' && targetId !== 'master'));
+      this.fxConfigs.get(targetId) || createDefaultFxConfig(isPlaybackChannel(targetId));
     this.fxConfigs.set(targetId, cfg);
 
     const volState = this.busFaderLevels.get(targetId) || { volume: 1, muted: false };
@@ -407,28 +808,40 @@ export class StudioAudioEngine {
     faderGain.connect(analyser);
 
     if (targetId === 'master') {
+      // RECORDING ONLY: Record Master feeds this.dest and NEVER ctx.destination directly.
+      // This guarantees unmonitored live inputs (mic/daw/desktop) can never leak to speakers.
       if (this.dest) {
         faderGain.connect(this.dest);
       }
       monitorGain.gain.value = cfg.monitorEnabled ? 1 : 0;
-      faderGain.connect(monitorGain);
-      monitorGain.connect(ctx.destination);
+      this.syncMonitorMasterSlots(ctx, cfg);
     } else {
+      // Always feed Record Master so recording captures all active sources with Master FX
       const masterStrip = this.strips.get('master');
       if (masterStrip) {
         faderGain.connect(masterStrip.input);
       }
-      const isTrackOrSynth = targetId !== 'mic' && targetId !== 'daw';
-      monitorGain.gain.value = isTrackOrSynth || cfg.monitorEnabled ? 1 : 0;
-      if (this.safeSpeakerBus) {
-        faderGain.connect(monitorGain);
-        monitorGain.connect(this.safeSpeakerBus);
+
+      // Monitoring respects each channel's own monitorEnabled flag.
+      // Live inputs ('mic', 'daw', 'desktop') stay muted on speakers unless explicitly enabled.
+      const allowMonitor = isPlaybackChannel(targetId)
+        ? cfg.monitorEnabled !== false
+        : Boolean(cfg.monitorEnabled);
+      monitorGain.gain.value = allowMonitor ? 1 : 0;
+
+      faderGain.connect(monitorGain);
+      if (this.directMonitorBus) {
+        monitorGain.connect(this.directMonitorBus);
+      }
+      if (this.monitorMasterInput) {
+        monitorGain.connect(this.monitorMasterInput);
       }
     }
 
     const strip: FxChannelStrip = {
       input,
       fxOut,
+      panNode: null,
       faderGain,
       monitorGain,
       analyser,
@@ -451,26 +864,34 @@ export class StudioAudioEngine {
     this.wireStripSlots(this.ctx, strip, cfg);
 
     if (targetId === 'master') {
-      strip.monitorGain.gain.setTargetAtTime(cfg.monitorEnabled ? 1 : 0, now, 0.015);
-      if (this.safeSpeakerBus) {
-        this.safeSpeakerBus.gain.setTargetAtTime(cfg.monitorEnabled ? 0 : 1, now, 0.015);
+      const masterOn = Boolean(cfg.monitorEnabled);
+      strip.monitorGain.gain.setTargetAtTime(masterOn ? 1 : 0, now, 0.015);
+      this.syncMonitorMasterSlots(this.ctx, cfg);
+      if (this.directMonitorGate) {
+        this.directMonitorGate.gain.setTargetAtTime(masterOn ? 0 : 1, now, 0.015);
+      }
+      if (this.masterMonitorGate) {
+        this.masterMonitorGate.gain.setTargetAtTime(masterOn ? 1 : 0, now, 0.015);
       }
     } else {
-      const isTrackOrSynth = targetId !== 'mic' && targetId !== 'daw';
-      strip.monitorGain.gain.setTargetAtTime(
-        isTrackOrSynth || cfg.monitorEnabled ? 1 : 0,
-        now,
-        0.015
-      );
+      const allowMonitor = isPlaybackChannel(targetId)
+        ? cfg.monitorEnabled !== false
+        : Boolean(cfg.monitorEnabled);
+      strip.monitorGain.gain.setTargetAtTime(allowMonitor ? 1 : 0, now, 0.015);
     }
   }
 
   public setMasterVolume(volume: number) {
     const val = Math.max(0, Math.min(1.4, volume));
     this.busFaderLevels.set('master', { volume: val, muted: false });
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
     const strip = this.strips.get('master');
-    if (strip && this.ctx) {
-      strip.faderGain.gain.setTargetAtTime(val, this.ctx.currentTime, 0.015);
+    if (strip) {
+      strip.faderGain.gain.setTargetAtTime(val, now, 0.015);
+    }
+    if (this.monitorVolumeGain) {
+      this.monitorVolumeGain.gain.setTargetAtTime(val, now, 0.015);
     }
   }
 
@@ -521,25 +942,13 @@ export class StudioAudioEngine {
     const busStream = ownsStream ? stream : new MediaStream(audioTracks);
     const source = ctx.createMediaStreamSource(busStream);
 
-    if (channel === 'desktop') {
-      const gain = ctx.createGain();
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = this.fftSize;
-      analyser.smoothingTimeConstant = 0.65;
-      gain.gain.value = muted ? 0 : initialVolume;
-      source.connect(gain);
-      gain.connect(analyser);
-      if (this.dest) {
-        gain.connect(this.dest);
-      }
-      this.desktopGain = gain;
-      this.desktopAnalyser = analyser;
-    } else {
-      this.busFaderLevels.set(channel, { volume: initialVolume, muted });
-      const strip = this.ensureStrip(channel);
-      strip.faderGain.gain.value = muted ? 0 : initialVolume;
-      source.connect(strip.input);
-    }
+    // All channels — including 'desktop' (system/screen audio) — enter their own
+    // FxChannelStrip and route into Record Master so volume, Master FX, Limiter,
+    // recording, and feedback-safe monitoring all work consistently.
+    this.busFaderLevels.set(channel, { volume: initialVolume, muted });
+    const strip = this.ensureStrip(channel);
+    strip.faderGain.gain.value = muted ? 0 : initialVolume;
+    source.connect(strip.input);
 
     this.rawSources[channel] = {
       source,
@@ -552,45 +961,25 @@ export class StudioAudioEngine {
 
   public detachChannel(channel: AudioChannelId) {
     const bus = this.rawSources[channel];
-    if (bus.source) {
-      try {
-        bus.source.disconnect();
-      } catch {
-        // ignore
-      }
-    }
+    safeDisconnect(bus.source);
     if (bus.ownsStream && bus.stream) {
       bus.stream.getTracks().forEach((t) => t.stop());
     }
     this.rawSources[channel] = { source: null, stream: null, ownsStream: false };
-
-    if (channel === 'desktop') {
-      this.desktopGain = null;
-      this.desktopAnalyser = null;
-    }
   }
 
   public setChannelGain(channel: AudioChannelId, volume: number, muted: boolean) {
+    this.busFaderLevels.set(channel, { volume, muted });
     if (!this.ctx) return;
     const value = muted ? 0 : Math.max(0, Math.min(1.5, volume));
-    if (channel === 'desktop') {
-      if (this.desktopGain) {
-        this.desktopGain.gain.setTargetAtTime(value, this.ctx.currentTime, 0.015);
-      }
-    } else {
-      this.busFaderLevels.set(channel, { volume, muted });
-      const strip = this.strips.get(channel);
-      if (strip) {
-        strip.faderGain.gain.setTargetAtTime(value, this.ctx.currentTime, 0.015);
-      }
+    const strip = this.strips.get(channel);
+    if (strip) {
+      strip.faderGain.gain.setTargetAtTime(value, this.ctx.currentTime, 0.015);
     }
   }
 
   public readChannelDb(target: FxTargetId | 'desktop'): number {
-    const analyser =
-      target === 'desktop'
-        ? this.desktopAnalyser
-        : this.strips.get(target)?.analyser ?? null;
+    const analyser = this.strips.get(target)?.analyser ?? null;
     if (!analyser) return -60;
 
     analyser.getByteTimeDomainData(this.levelBuffer);
@@ -613,7 +1002,8 @@ export class StudioAudioEngine {
     name: string,
     kind: 'imported' | 'recorded',
     blob: Blob,
-    blobUrl?: string
+    blobUrl?: string,
+    sourceFileRef?: string
   ): Promise<DawTrackMeta> {
     const ctx = this.ensureContext();
     const arrayBuffer = await blob.arrayBuffer();
@@ -627,9 +1017,15 @@ export class StudioAudioEngine {
       kind,
       durationSec: decoded.duration,
       volume: 0.9,
+      pan: 0,
       muted: false,
       solo: false,
       loop: false,
+      startOffsetSec: 0,
+      clipInSec: 0,
+      clipOutSec: Number(decoded.duration.toFixed(3)),
+      sourceFileRef,
+      missingSource: false,
       peaks: extractWaveformPeaks(decoded, 64),
       blobUrl,
     };
@@ -639,48 +1035,119 @@ export class StudioAudioEngine {
     return this.trackBuffers.get(id);
   }
 
+  public getTrackBufferCount(): number {
+    return this.trackBuffers.size;
+  }
+
+  private applyStripPan(strip: FxChannelStrip, panValue: number | undefined, now: number) {
+    if (!this.ctx) return;
+    const pan = clampPan(panValue);
+    if (!strip.panNode) {
+      // Lazy: allocate StereoPannerNode only when a track pans off center (0% extra overhead centered)
+      if (Math.abs(pan) < 0.005 || typeof this.ctx.createStereoPanner !== 'function') {
+        return;
+      }
+      const panner = this.ctx.createStereoPanner();
+      panner.pan.value = pan;
+      try {
+        strip.fxOut.disconnect(strip.faderGain);
+      } catch {
+        // ignore if topology changed
+      }
+      strip.fxOut.connect(panner);
+      panner.connect(strip.faderGain);
+      strip.panNode = panner;
+      return;
+    }
+    strip.panNode.pan.setTargetAtTime(pan, now, 0.015);
+  }
+
+  private disposeStrip(strip: FxChannelStrip) {
+    strip.compiledSlots.forEach((c) => c.dispose());
+    strip.compiledSlots = [];
+    safeDisconnect(strip.input);
+    safeDisconnect(strip.fxOut);
+    safeDisconnect(strip.panNode);
+    strip.panNode = null;
+    safeDisconnect(strip.faderGain);
+    safeDisconnect(strip.monitorGain);
+    safeDisconnect(strip.analyser);
+    safeDisconnect(strip.tapDest);
+    strip.tapDest = null;
+  }
+
   public removeTrackBuffer(id: string) {
     this.stopSingleTrackSource(id);
     this.trackBuffers.delete(id);
     const strip = this.strips.get(id);
     if (strip) {
-      strip.compiledSlots.forEach((c) => c.dispose());
-      try {
-        strip.input.disconnect();
-        strip.fxOut.disconnect();
-        strip.faderGain.disconnect();
-        strip.monitorGain.disconnect();
-      } catch {
-        // ignore
-      }
+      this.disposeStrip(strip);
       this.strips.delete(id);
     }
     this.fxConfigs.delete(id);
+    this.busFaderLevels.delete(id);
+  }
+
+  /** Releases all DAW track buffers and strips (e.g. when switching or closing a project). */
+  public clearAllTracks() {
+    this.stopTracks();
+    for (const id of Array.from(this.trackBuffers.keys())) {
+      this.removeTrackBuffer(id);
+    }
+    this.lastTracksSnapshot = [];
+  }
+
+  /**
+   * Renders a full stereo offline mixdown WAV matching audible tracks, volume,
+   * constant-power pan, mute/solo, timeline offset, non-destructive trim, and Master volume.
+   */
+  public exportOfflineMixWav(
+    tracks: readonly DawTrackMeta[],
+    masterVolume: number
+  ): { blob: Blob; stats: Omit<OfflineMixResult, 'left' | 'right'> } {
+    const result = mixTracksOffline(
+      tracks,
+      this.trackBuffers,
+      masterVolume,
+      this.ctx?.sampleRate
+    );
+    const wavBytes = encodeStereoPcmToWavBytes(result.left, result.right, result.sampleRate);
+    const copy = new Uint8Array(wavBytes.byteLength);
+    copy.set(wavBytes);
+    const { left: _l, right: _r, ...stats } = result;
+    return {
+      blob: new Blob([copy], { type: 'audio/wav' }),
+      stats,
+    };
   }
 
   private stopSingleTrackSource(id: string) {
     const inst = this.playingSources.get(id);
     if (inst) {
+      inst.source.onended = null;
       try {
         inst.source.stop();
-        inst.source.disconnect();
-        inst.gain.disconnect();
       } catch {
         // already stopped
       }
+      safeDisconnect(inst.source);
+      safeDisconnect(inst.gain);
       this.playingSources.delete(id);
     }
   }
 
   public updateTrackMix(tracks: DawTrackMeta[]) {
+    this.lastTracksSnapshot = tracks;
     if (!this.ctx) return;
     const anySolo = tracks.some((t) => t.solo);
     const now = this.ctx.currentTime;
     for (const t of tracks) {
       const audible = !t.muted && (!anySolo || t.solo);
+      this.busFaderLevels.set(t.id, { volume: t.volume, muted: !audible });
       const strip = this.strips.get(t.id);
       if (strip) {
         strip.faderGain.gain.setTargetAtTime(audible ? t.volume : 0, now, 0.015);
+        this.applyStripPan(strip, t.pan, now);
       }
       const inst = this.playingSources.get(t.id);
       if (inst) {
@@ -691,6 +1158,7 @@ export class StudioAudioEngine {
 
   public playTracks(tracks: DawTrackMeta[], fromSec: number) {
     const ctx = this.ensureContext();
+    this.lastTracksSnapshot = tracks;
     this.stopAllTrackSources();
 
     const anySolo = tracks.some((t) => t.solo);
@@ -702,26 +1170,74 @@ export class StudioAudioEngine {
       const buffer = this.trackBuffers.get(track.id);
       if (!buffer) continue;
 
-      let startOffset = this.playbackOffsetSec;
-      if (track.loop && buffer.duration > 0) {
-        startOffset = startOffset % buffer.duration;
-      } else if (startOffset >= buffer.duration) {
-        continue;
+      const clipStartOnTimeline = clampOffsetSec(track.startOffsetSec);
+      const { clipInSec, clipOutSec, effectiveDurationSec } = clampNonDestructiveClip({
+        durationSec: buffer.duration,
+        clipInSec: track.clipInSec,
+        clipOutSec: track.clipOutSec,
+      });
+      if (effectiveDurationSec <= 0) continue;
+
+      let scheduleDelaySec = 0;
+      let startOffset = clipInSec;
+      let playDuration: number | undefined;
+
+      if (track.loop) {
+        if (this.playbackOffsetSec < clipStartOnTimeline) {
+          scheduleDelaySec = clipStartOnTimeline - this.playbackOffsetSec;
+          startOffset = clipInSec;
+        } else {
+          const elapsedInClip = (this.playbackOffsetSec - clipStartOnTimeline) % effectiveDurationSec;
+          startOffset = clipInSec + elapsedInClip;
+        }
+      } else {
+        const clipEndOnTimeline = clipStartOnTimeline + effectiveDurationSec;
+        if (this.playbackOffsetSec >= clipEndOnTimeline) {
+          continue;
+        }
+        if (this.playbackOffsetSec < clipStartOnTimeline) {
+          scheduleDelaySec = clipStartOnTimeline - this.playbackOffsetSec;
+          startOffset = clipInSec;
+          playDuration = effectiveDurationSec;
+        } else {
+          const elapsedInClip = this.playbackOffsetSec - clipStartOnTimeline;
+          startOffset = clipInSec + elapsedInClip;
+          playDuration = Math.max(0.01, effectiveDurationSec - elapsedInClip);
+        }
       }
 
-      const strip = this.ensureStrip(track.id);
       const audible = !track.muted && (!anySolo || track.solo);
+      this.busFaderLevels.set(track.id, { volume: track.volume, muted: !audible });
+      const strip = this.ensureStrip(track.id);
       strip.faderGain.gain.value = audible ? track.volume : 0;
+      this.applyStripPan(strip, track.pan, ctx.currentTime);
 
       const src = ctx.createBufferSource();
       src.buffer = buffer;
       src.loop = track.loop;
+      if (track.loop) {
+        src.loopStart = clipInSec;
+        src.loopEnd = clipOutSec;
+      }
       const unityGain = ctx.createGain();
       unityGain.gain.value = 1;
 
       src.connect(unityGain);
       unityGain.connect(strip.input);
-      src.start(0, startOffset);
+      src.onended = () => {
+        safeDisconnect(src);
+        safeDisconnect(unityGain);
+        if (this.playingSources.get(track.id)?.source === src) {
+          this.playingSources.delete(track.id);
+        }
+      };
+
+      const startWhen = ctx.currentTime + scheduleDelaySec;
+      if (!track.loop && playDuration !== undefined) {
+        src.start(startWhen, startOffset, playDuration);
+      } else {
+        src.start(startWhen, startOffset);
+      }
 
       this.playingSources.set(track.id, { source: src, gain: unityGain });
     }
@@ -753,6 +1269,14 @@ export class StudioAudioEngine {
     for (const id of Array.from(this.playingSources.keys())) {
       this.stopSingleTrackSource(id);
     }
+  }
+
+  private stopAllVoicesAndTimers() {
+    this.cleanupTimers.forEach((timerId) => clearTimeout(timerId));
+    this.cleanupTimers.clear();
+    const voices = [...this.activeVoices];
+    this.activeVoices = [];
+    voices.forEach((v) => v.stop());
   }
 
   // --- Internal Virtual Synth & Beat ---
@@ -833,32 +1357,44 @@ export class StudioAudioEngine {
     osc2.start(now);
 
     let stopped = false;
-    const stop = () => {
-      if (stopped) return;
-      stopped = true;
-      const t = ctx.currentTime;
-      env.gain.cancelScheduledValues(t);
-      env.gain.setValueAtTime(Math.max(0.001, env.gain.value), t);
-      env.gain.exponentialRampToValueAtTime(0.0001, t + release);
-      osc1.stop(t + release + 0.03);
-      osc2.stop(t + release + 0.03);
-      window.setTimeout(() => {
-        try {
-          osc1.disconnect();
-          osc2.disconnect();
-          filter.disconnect();
-          env.disconnect();
-        } catch {
-          // ignore
+    const handle = {
+      stop: () => {
+        if (stopped) return;
+        stopped = true;
+        this.activeVoices = this.activeVoices.filter((v) => v !== handle);
+
+        if (ctx.state === 'closed') {
+          safeDisconnect(osc1);
+          safeDisconnect(osc2);
+          safeDisconnect(filter);
+          safeDisconnect(env);
+          return;
         }
-      }, (release + 0.08) * 1000);
+
+        const t = ctx.currentTime;
+        env.gain.cancelScheduledValues(t);
+        env.gain.setValueAtTime(Math.max(0.001, env.gain.value), t);
+        env.gain.exponentialRampToValueAtTime(0.0001, t + release);
+        try {
+          osc1.stop(t + release + 0.03);
+          osc2.stop(t + release + 0.03);
+        } catch {
+          // ignore if already stopped
+        }
+        const timerId = setTimeout(() => {
+          this.cleanupTimers.delete(timerId);
+          safeDisconnect(osc1);
+          safeDisconnect(osc2);
+          safeDisconnect(filter);
+          safeDisconnect(env);
+        }, (release + 0.08) * 1000);
+        this.cleanupTimers.add(timerId);
+      },
     };
 
-    const handle = { stop };
     this.activeVoices.push(handle);
     return () => {
-      this.activeVoices = this.activeVoices.filter((v) => v !== handle);
-      stop();
+      handle.stop();
     };
   }
 
@@ -877,6 +1413,10 @@ export class StudioAudioEngine {
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
       osc.connect(gain);
       gain.connect(synthStrip.input);
+      osc.onended = () => {
+        safeDisconnect(osc);
+        safeDisconnect(gain);
+      };
       osc.start(now);
       osc.stop(now + 0.2);
     } else if (kind === 'snare') {
@@ -889,6 +1429,10 @@ export class StudioAudioEngine {
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
       osc.connect(gain);
       gain.connect(synthStrip.input);
+      osc.onended = () => {
+        safeDisconnect(osc);
+        safeDisconnect(gain);
+      };
       osc.start(now);
       osc.stop(now + 0.15);
     } else if (kind === 'hat') {
@@ -904,6 +1448,11 @@ export class StudioAudioEngine {
       osc.connect(hp);
       hp.connect(gain);
       gain.connect(synthStrip.input);
+      osc.onended = () => {
+        safeDisconnect(osc);
+        safeDisconnect(hp);
+        safeDisconnect(gain);
+      };
       osc.start(now);
       osc.stop(now + 0.06);
     } else {
@@ -915,23 +1464,69 @@ export class StudioAudioEngine {
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
       osc.connect(gain);
       gain.connect(synthStrip.input);
+      osc.onended = () => {
+        safeDisconnect(osc);
+        safeDisconnect(gain);
+      };
       osc.start(now);
       osc.stop(now + 0.05);
     }
   }
 
+  private teardownGraphNodes() {
+    if (this.keepAliveSource) {
+      try {
+        this.keepAliveSource.stop();
+      } catch {
+        // ignore
+      }
+      safeDisconnect(this.keepAliveSource);
+      this.keepAliveSource = null;
+    }
+    safeDisconnect(this.keepAliveGain);
+    this.keepAliveGain = null;
+
+    this.monitorMasterCompiledSlots.forEach((c) => c.dispose());
+    this.monitorMasterCompiledSlots = [];
+    this.monitorMasterTopologyKey = 'off|off|off|off';
+
+    safeDisconnect(this.directMonitorBus);
+    safeDisconnect(this.directMonitorGate);
+    safeDisconnect(this.monitorMasterInput);
+    safeDisconnect(this.monitorMasterFxOut);
+    safeDisconnect(this.masterMonitorGate);
+    safeDisconnect(this.monitorVolumeGain);
+    safeDisconnect(this.dest);
+
+    this.directMonitorBus = null;
+    this.directMonitorGate = null;
+    this.monitorMasterInput = null;
+    this.monitorMasterFxOut = null;
+    this.masterMonitorGate = null;
+    this.monitorVolumeGain = null;
+    this.dest = null;
+
+    this.strips.forEach((s) => this.disposeStrip(s));
+    this.strips.clear();
+    this.sharedReverbBuffer = null;
+  }
+
   public dispose() {
     this.stopAllTrackSources();
-    this.activeVoices.forEach((v) => v.stop());
-    this.activeVoices = [];
+    this.isPlayingTracks = false;
+    this.stopAllVoicesAndTimers();
     this.detachChannel('mic');
     this.detachChannel('daw');
     this.detachChannel('desktop');
-    this.strips.forEach((s) => s.compiledSlots.forEach((c) => c.dispose()));
-    this.strips.clear();
+    this.teardownGraphNodes();
+    this.trackBuffers.clear();
+    this.lastTracksSnapshot = [];
     if (this.ctx) {
-      void this.ctx.close();
+      const ctx = this.ctx;
       this.ctx = null;
+      if (ctx.state !== 'closed') {
+        void ctx.close();
+      }
     }
   }
 }

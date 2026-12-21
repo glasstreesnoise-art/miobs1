@@ -1,11 +1,15 @@
-import { Download, Film, Trash2 } from 'lucide-react';
+import { AlertTriangle, Download, Film, FolderDown, HardDrive, RotateCcw, Trash2 } from 'lucide-react';
 import { useState } from 'react';
-import type { RecordingItem } from '../types/studio';
+import type { IncompleteRecordingItem, RecordingItem } from '../types/studio';
 
 interface RecordingsViewProps {
   recordings: RecordingItem[];
   onDeleteRecording: (id: string) => void;
   onGoToStudio: () => void;
+  desktopRecordingsDir?: string | null;
+  onSaveToFolder?: (id: string) => Promise<{ ok: boolean; message: string }>;
+  incompleteRecordings?: IncompleteRecordingItem[];
+  onRecoverIncomplete?: (manifestPath: string) => Promise<{ ok: boolean; message: string }>;
 }
 
 function formatSize(bytes: number): string {
@@ -23,13 +27,39 @@ export function RecordingsView({
   recordings,
   onDeleteRecording,
   onGoToStudio,
+  desktopRecordingsDir = null,
+  onSaveToFolder,
+  incompleteRecordings = [],
+  onRecoverIncomplete,
 }: RecordingsViewProps) {
   const [selectedId, setSelectedId] = useState<string | null>(
     recordings[0]?.id || null
   );
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const [saveFeedback, setSaveFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [recoveringPath, setRecoveringPath] = useState<string | null>(null);
+  const [recoverFeedback, setRecoverFeedback] = useState<{ ok: boolean; message: string } | null>(null);
 
   const activeItem =
     recordings.find((r) => r.id === selectedId) || recordings[0] || null;
+
+  const handleSave = async (id: string) => {
+    if (!onSaveToFolder) return;
+    setSavingId(id);
+    setSaveFeedback(null);
+    const result = await onSaveToFolder(id);
+    setSaveFeedback(result);
+    setSavingId(null);
+  };
+
+  const handleRecover = async (manifestPath: string) => {
+    if (!onRecoverIncomplete) return;
+    setRecoveringPath(manifestPath);
+    setRecoverFeedback(null);
+    const result = await onRecoverIncomplete(manifestPath);
+    setRecoverFeedback(result);
+    setRecoveringPath(null);
+  };
 
   return (
     <div className="flex-1 overflow-y-auto px-6 py-8">
@@ -79,14 +109,29 @@ export function RecordingsView({
             <div className="bg-[#0E131D] border border-slate-800/90 rounded-lg overflow-hidden">
               {activeItem && (
                 <>
-                  <div className="bg-black aspect-video">
-                    <video
-                      key={activeItem.url}
-                      src={activeItem.url}
-                      controls
-                      className="w-full h-full object-contain"
-                    />
-                  </div>
+                  {activeItem.url ? (
+                    <div className="bg-black aspect-video">
+                      <video
+                        key={activeItem.url}
+                        src={activeItem.url}
+                        controls
+                        className="w-full h-full object-contain"
+                      />
+                    </div>
+                  ) : (
+                    <div className="bg-[#090D14] aspect-video flex flex-col items-center justify-center p-6 text-center space-y-2">
+                      <HardDrive className="w-8 h-8 text-emerald-400" />
+                      <div className="text-sm font-semibold text-slate-100">
+                        Guardado progresivo directamente en disco
+                      </div>
+                      <p className="text-xs text-slate-400 font-mono break-all max-w-lg">
+                        {activeItem.savedPath || activeItem.filename}
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        No se mantuvo una copia completa en RAM para proteger la memoria del equipo.
+                      </p>
+                    </div>
+                  )}
                   <div className="p-4 flex flex-wrap items-center justify-between gap-4 border-t border-slate-800/80">
                     <div>
                       <h2 className="text-sm font-semibold text-white">
@@ -101,16 +146,46 @@ export function RecordingsView({
                         <span aria-hidden="true">·</span>
                         <span>{formatSize(activeItem.blobSize)}</span>
                       </div>
+                      {activeItem.warning && (
+                        <p className="mt-1 text-[11px] text-amber-300">{activeItem.warning}</p>
+                      )}
                     </div>
-                    <a
-                      href={activeItem.url}
-                      download={activeItem.filename}
-                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Descargar video</span>
-                    </a>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {onSaveToFolder && activeItem.url && (
+                        <button
+                          type="button"
+                          onClick={() => void handleSave(activeItem.id)}
+                          disabled={savingId === activeItem.id}
+                          title={desktopRecordingsDir || 'Guardar en carpeta configurada'}
+                          className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                        >
+                          <FolderDown className="w-3.5 h-3.5" />
+                          <span>
+                            {savingId === activeItem.id ? 'Guardando...' : 'Guardar en carpeta'}
+                          </span>
+                        </button>
+                      )}
+                      {activeItem.url && (
+                        <a
+                          href={activeItem.url}
+                          download={activeItem.filename}
+                          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Descargar video</span>
+                        </a>
+                      )}
+                    </div>
                   </div>
+                  {saveFeedback && (
+                    <div
+                      className={`px-4 py-2.5 text-xs border-t border-slate-800/80 font-mono break-all ${
+                        saveFeedback.ok ? 'text-emerald-300 bg-emerald-950/20' : 'text-amber-300 bg-amber-950/20'
+                      }`}
+                    >
+                      {saveFeedback.message}
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -147,14 +222,16 @@ export function RecordingsView({
                     </button>
 
                     <div className="flex items-center gap-1.5 shrink-0">
-                      <a
-                        href={rec.url}
-                        download={rec.filename}
-                        aria-label={`Descargar ${rec.filename}`}
-                        className="p-1.5 text-slate-300 hover:text-white bg-slate-800/70 rounded"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                      </a>
+                      {rec.url && (
+                        <a
+                          href={rec.url}
+                          download={rec.filename}
+                          aria-label={`Descargar ${rec.filename}`}
+                          className="p-1.5 text-slate-300 hover:text-white bg-slate-800/70 rounded"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </a>
+                      )}
                       <button
                         type="button"
                         onClick={() => onDeleteRecording(rec.id)}
@@ -169,6 +246,41 @@ export function RecordingsView({
               })}
             </div>
           </div>
+        )}
+
+        {incompleteRecordings.length > 0 && onRecoverIncomplete && (
+          <section className="border border-amber-700/50 bg-amber-950/15 rounded-lg p-5 space-y-3">
+            <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>Grabaciones incompletas detectadas ({incompleteRecordings.length})</span>
+            </div>
+            <div className="divide-y divide-amber-800/30">
+              {incompleteRecordings.map((inc) => (
+                <div key={inc.manifestPath} className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-mono text-slate-200 truncate">{inc.partPath}</div>
+                    <div className="text-[11px] text-slate-400 font-mono">
+                      {formatSize(inc.sizeBytes)} · {inc.container.toUpperCase()} · estado: {inc.state}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRecover(inc.manifestPath)}
+                    disabled={recoveringPath === inc.manifestPath}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-200 rounded-md whitespace-nowrap disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{recoveringPath === inc.manifestPath ? 'Recuperando...' : 'Recuperar (.mkv)'}</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+            {recoverFeedback && (
+              <p className={`text-xs font-mono break-all ${recoverFeedback.ok ? 'text-emerald-300' : 'text-red-300'}`}>
+                {recoverFeedback.message}
+              </p>
+            )}
+          </section>
         )}
       </div>
     </div>
