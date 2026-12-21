@@ -152,6 +152,21 @@ export function redactStreamKey(text: string, key: string): string {
   return out;
 }
 
+/**
+ * Escapes special characters required by FFmpeg's `tee` muxer slave syntax
+ * (mirrors `escape_tee_path` in `src-tauri/src/streaming_engine.rs`).
+ * Prevents Windows backslashes (`\`) and drive colons (`:`) from being stripped
+ * or misinterpreted by FFmpeg's `av_get_token` parser.
+ */
+export function escapeFfmpegTeePath(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/:/g, '\\:')
+    .replace(/\|/g, '\\|')
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]');
+}
+
 export function validateStreamUrl(raw: string): StreamUrlValidation {
   const trimmed = raw.trim();
   if (!trimmed) {

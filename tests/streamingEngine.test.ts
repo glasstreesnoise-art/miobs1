@@ -9,6 +9,7 @@ import { buildProjectPayload } from '../src/utils/desktopBridge';
 import {
   buildIdleStreamStatus,
   deleteStreamCredentialIpc,
+  escapeFfmpegTeePath,
   getLiveStreamStatusIpc,
   getStreamCredentialSummaryIpc,
   maskStreamKey,
@@ -265,14 +266,22 @@ test('simulated Tauri IPC lifecycle protects credentials and handles reconnect/s
 });
 
 test('Real local FFmpeg RTMP server receives live H.264/AAC stream and simultaneous tee MKV recording', async () => {
+  // Verify Windows-style paths and tee metacharacters match Rust `escape_tee_path`
+  assert.equal(
+    escapeFfmpegTeePath('C:\\Users\\runneradmin\\AppData\\Local\\Temp\\out:1[a]|b\\simultaneous.mkv'),
+    'C\\:\\\\Users\\\\runneradmin\\\\AppData\\\\Local\\\\Temp\\\\out\\:1\\[a\\]\\|b\\\\simultaneous.mkv'
+  );
+
   const tmpDir = makeTempDir('kadro_stage5_rtmp_');
   const rxPath = path.join(tmpDir, 'received.flv');
   const recPath = path.join(tmpDir, 'simultaneous.mkv');
   const secretKey = 'LOCAL-TEST-KEY-5521';
   const port = await findFreePort();
   const url = `rtmp://127.0.0.1:${port}/live/${secretKey}`;
+  const teeSpec = `[f=flv:onfail=abort]${escapeFfmpegTeePath(url)}|[f=matroska:onfail=abort]${escapeFfmpegTeePath(recPath)}`;
 
   // Real local RTMP receiver (loopback only — never contacts YouTube or any external host)
+  let serverStderr = '';
   const server = spawn(
     'ffmpeg',
     [
@@ -293,9 +302,21 @@ test('Real local FFmpeg RTMP server receives live H.264/AAC stream and simultane
     ],
     { stdio: ['ignore', 'ignore', 'pipe'] }
   );
+  server.stderr.on('data', (d) => {
+    serverStderr += String(d);
+  });
+  const serverClosed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+    server.once('error', reject);
+    server.once('close', (code, signal) => resolve({ code, signal }));
+  });
 
   try {
     await delay(400);
+    if (server.exitCode !== null || server.signalCode !== null) {
+      throw new Error(
+        `FFmpeg RTMP server exited early (code=${server.exitCode}, signal=${server.signalCode}): ${redactStreamKey(serverStderr, secretKey)}`
+      );
+    }
 
     let progressOut = '';
     let stderrOut = '';
@@ -355,7 +376,7 @@ test('Real local FFmpeg RTMP server receives live H.264/AAC stream and simultane
           '1:a:0',
           '-f',
           'tee',
-          `[f=flv:onfail=abort]${url}|[f=matroska:onfail=ignore]${recPath}`,
+          teeSpec,
         ],
         { stdio: ['ignore', 'pipe', 'pipe'] }
       );
@@ -372,27 +393,36 @@ test('Real local FFmpeg RTMP server receives live H.264/AAC stream and simultane
       });
     });
 
-    await new Promise<void>((resolve) => {
-      if (server.exitCode !== null || server.signalCode !== null) {
-        resolve();
-        return;
-      }
-      const timer = setTimeout(() => {
-        server.kill('SIGTERM');
-        resolve();
-      }, 3000);
-      server.once('exit', () => {
-        clearTimeout(timer);
-        resolve();
-      });
+    // Wait deterministically for the RTMP receiver process to flush and close
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const serverExit = await Promise.race([
+      serverClosed,
+      new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(() => {
+          server.kill();
+          reject(
+            new Error(
+              `FFmpeg RTMP server did not close within 5000ms: ${redactStreamKey(serverStderr, secretKey)}`
+            )
+          );
+        }, 5000);
+      }),
+    ]).finally(() => {
+      if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
     });
+    assert.equal(
+      serverExit.code,
+      0,
+      `FFmpeg RTMP server exited ${serverExit.code} (signal=${serverExit.signal}): ${redactStreamKey(serverStderr, secretKey)}`
+    );
 
-    // Verify real progress metrics emitted
+    // Verify real progress metrics emitted and no secret key leakage
     assert.match(progressOut, /frame=\d+/);
     assert.equal(redactStreamKey(stderrOut, secretKey).includes(secretKey), false);
+    assert.equal(redactStreamKey(serverStderr, secretKey).includes(secretKey), false);
 
     // Verify real RTMP received stream
-    assert.ok(fs.existsSync(rxPath));
+    assert.ok(fs.existsSync(rxPath), `Expected received FLV at ${rxPath}`);
     assert.ok(fs.statSync(rxPath).size > 20_000, 'Expected real FLV bytes received over RTMP');
     const probeRx = JSON.parse(
       execFileSync(
@@ -405,7 +435,7 @@ test('Real local FFmpeg RTMP server receives live H.264/AAC stream and simultane
     assert.ok(probeRx.streams.some((s) => s.codec_name === 'aac' && s.sample_rate === '48000'));
 
     // Verify simultaneous single-encode MKV recording is valid and playable
-    assert.ok(fs.existsSync(recPath));
+    assert.ok(fs.existsSync(recPath), `Expected simultaneous MKV at ${recPath}`);
     assert.ok(fs.statSync(recPath).size > 20_000, 'Expected valid simultaneous MKV bytes');
     const probeMkv = JSON.parse(
       execFileSync(
@@ -418,8 +448,9 @@ test('Real local FFmpeg RTMP server receives live H.264/AAC stream and simultane
     assert.ok(probeMkv.streams.some((s) => s.codec_name === 'aac' && s.sample_rate === '48000'));
   } finally {
     if (server.exitCode === null && server.signalCode === null) {
-      server.kill('SIGKILL');
+      server.kill();
     }
+    await serverClosed.catch(() => undefined);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
