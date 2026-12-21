@@ -67,6 +67,7 @@ import {
   selectBestEncoder,
 } from './utils/recordingEngine';
 import { DEFAULT_VIDEO_EFFECTS, VIDEO_EFFECT_PRESETS } from './utils/videoEffects';
+import { normalizeFilterChainWithReport } from './utils/videoFilters';
 
 const SCENES_STORAGE_KEY = 'kadro_studio_scenes_v1';
 const OVERRIDES_STORAGE_KEY = 'kadro_studio_overrides_v2';
@@ -197,17 +198,42 @@ const DEFAULT_OVERRIDES: EnvironmentOverrides = {
   minimalUiWhileRecording: true,
 };
 
-function loadInitialScenes(): StudioScene[] {
+function normalizeScenesFiltersWithReport(list: StudioScene[]): {
+  scenes: StudioScene[];
+  warnings: string[];
+} {
+  const warnings: string[] = [];
+  const scenes = list.map((sc) => ({
+    ...sc,
+    sources: Array.isArray(sc.sources)
+      ? sc.sources.map((src) => {
+          if (src.filters === undefined) return src;
+          const res = normalizeFilterChainWithReport(src.filters);
+          if (res.warnings.length > 0) {
+            for (const w of res.warnings) {
+              warnings.push(`[${sc.name} / ${src.name}] ${w}`);
+            }
+          }
+          return { ...src, filters: res.filters };
+        })
+      : [],
+  }));
+  return { scenes, warnings };
+}
+
+function loadInitialScenesWithWarnings(): { scenes: StudioScene[]; warnings: string[] } {
   try {
     const raw = localStorage.getItem(SCENES_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as StudioScene[];
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return normalizeScenesFiltersWithReport(parsed);
+      }
     }
   } catch {
     // ignore storage errors
   }
-  return DEFAULT_SCENES;
+  return { scenes: DEFAULT_SCENES, warnings: [] };
 }
 
 function loadInitialOverrides(): EnvironmentOverrides {
@@ -264,8 +290,9 @@ export default function App() {
   const [hasStoredOverrides] = useState(() => Boolean(localStorage.getItem(OVERRIDES_STORAGE_KEY)));
 
   // Scenes
-  const [scenes, setScenes] = useState<StudioScene[]>(loadInitialScenes);
-  const [activeSceneId, setActiveSceneId] = useState<string>(() => loadInitialScenes()[0].id);
+  const [initialScenesLoad] = useState(loadInitialScenesWithWarnings);
+  const [scenes, setScenes] = useState<StudioScene[]>(initialScenesLoad.scenes);
+  const [activeSceneId, setActiveSceneId] = useState<string>(initialScenesLoad.scenes[0].id);
 
   // Media streams & error notifications
   const [screenStream, setScreenStream] = useState<MediaStream | null>(null);
@@ -339,7 +366,9 @@ export default function App() {
   const [desktopPaths, setDesktopPaths] = useState<DesktopPaths | null>(null);
   const [recordingsDir, setRecordingsDir] = useState<string | null>(null);
   const [secretStatus, setSecretStatus] = useState<SecretStorageStatus | null>(null);
-  const [desktopNotice, setDesktopNotice] = useState<string | null>(null);
+  const [desktopNotice, setDesktopNotice] = useState<string | null>(() =>
+    initialScenesLoad.warnings.length > 0 ? initialScenesLoad.warnings.join(' | ') : null
+  );
   const desktopHydratedRef = useRef(false);
   const desktopHasOverridesRef = useRef(false);
   const desktopSaveTimerRef = useRef<number | null>(null);
@@ -486,8 +515,12 @@ export default function App() {
           setOverrides((prev) => ({ ...prev, ...saved.overrides }));
         }
         if (Array.isArray(saved?.scenes) && saved.scenes.length > 0) {
-          setScenes(saved.scenes);
-          setActiveSceneId(saved.scenes[0].id);
+          const normalized = normalizeScenesFiltersWithReport(saved.scenes);
+          setScenes(normalized.scenes);
+          setActiveSceneId(normalized.scenes[0].id);
+          if (normalized.warnings.length > 0) {
+            setDesktopNotice(normalized.warnings.join(' | '));
+          }
         }
         if (saved?.fxConfigs) {
           setFxConfigs((prev) => ({ ...prev, ...saved.fxConfigs }));
@@ -1415,8 +1448,9 @@ export default function App() {
   const applyLoadedProject = (project: KadroProjectFile, sourceLabel: string) => {
     desktopHasOverridesRef.current = true;
     setOverrides((prev) => ({ ...prev, ...project.overrides }));
-    setScenes(project.scenes);
-    setActiveSceneId(project.scenes[0].id);
+    const normalized = normalizeScenesFiltersWithReport(project.scenes);
+    setScenes(normalized.scenes);
+    setActiveSceneId(normalized.scenes[0].id);
     setFxConfigs((prev) => ({ ...prev, ...project.fxConfigs }));
     if (project.dawProject) {
       dawTracksRef.current.forEach((t) => {
@@ -1436,7 +1470,11 @@ export default function App() {
         }))
       );
     }
-    setDesktopNotice(`Proyecto cargado: ${sourceLabel}`);
+    setDesktopNotice(
+      normalized.warnings.length > 0
+        ? `Proyecto cargado: ${sourceLabel} — ${normalized.warnings.join(' | ')}`
+        : `Proyecto cargado: ${sourceLabel}`
+    );
   };
 
   const handleSaveProject = async () => {

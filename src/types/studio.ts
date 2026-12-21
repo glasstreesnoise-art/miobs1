@@ -36,6 +36,26 @@ export interface VideoEffectsConfig {
   chromaSimilarity: number; // 15..95
 }
 
+export type VideoFilterType =
+  | 'gaussian_blur'
+  | 'glow_bloom'
+  | 'vhs'
+  | 'crt'
+  | 'film_grain'
+  | 'chromatic_aberration'
+  | 'glitch'
+  | 'lut_grading';
+
+export type VideoFilterParamValue = number | string | boolean;
+
+export interface VideoFilterInstance {
+  id: string;
+  type: VideoFilterType;
+  name: string;
+  enabled: boolean;
+  params: Record<string, VideoFilterParamValue>;
+}
+
 export interface HardwareProbeResult {
   osLabel: string;
   isWindows10: boolean;
@@ -125,6 +145,7 @@ export interface SceneSource {
   borderRadius: number;
   mirrored?: boolean;
   effects?: VideoEffectsConfig;
+  filters?: VideoFilterInstance[];
   textContent?: string;
   textSubtitle?: string;
   textColor?: string;

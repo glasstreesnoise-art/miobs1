@@ -56,6 +56,12 @@ import {
   renderChromaKeyedFrame,
   VIDEO_EFFECT_PRESETS,
 } from '../utils/videoEffects';
+import {
+  FilterBufferPool,
+  hasActiveFilters,
+  sourceCanAnimateTemporalFilters,
+} from '../utils/videoFilters';
+import { SourceFiltersPanel } from './SourceFiltersPanel';
 
 interface StudioWorkspaceProps {
   profile: AdaptiveProfile;
@@ -285,10 +291,12 @@ export function StudioWorkspace({
   const [showAddSceneInput, setShowAddSceneInput] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [showEngineDetails, setShowEngineDetails] = useState(false);
+  const [imageLoadVersion, setImageLoadVersion] = useState(0);
 
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
   const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
   const chromaScratchRef = useRef<HTMLCanvasElement | null>(null);
+  const filterPoolRef = useRef<FilterBufferPool | null>(null);
   const loadedImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -351,7 +359,11 @@ export function StudioWorkspace({
         cameraVideoRef.current = null;
       }
       chromaScratchRef.current = null;
+      filterPoolRef.current?.dispose();
+      filterPoolRef.current = null;
       imagesMap.forEach((img) => {
+        img.onload = null;
+        img.onerror = null;
         img.src = '';
       });
       imagesMap.clear();
@@ -366,20 +378,35 @@ export function StudioWorkspace({
       if (src.kind === 'image' && src.imageUrl) {
         activeUrls.add(src.imageUrl);
         if (!loadedImagesRef.current.has(src.imageUrl)) {
+          const url = src.imageUrl;
           const img = new Image();
-          img.src = src.imageUrl;
-          loadedImagesRef.current.set(src.imageUrl, img);
+          img.onload = () => {
+            if (loadedImagesRef.current.get(url) === img) {
+              setImageLoadVersion((v) => v + 1);
+            }
+          };
+          img.onerror = () => {
+            img.onload = null;
+            img.onerror = null;
+          };
+          img.src = url;
+          loadedImagesRef.current.set(url, img);
         }
       }
     });
     const referencedEverywhere = new Set<string>();
+    const activeFilterSourceIds = new Set<string>();
     scenes.forEach((sc) =>
       sc.sources.forEach((src) => {
         if (src.kind === 'image' && src.imageUrl) referencedEverywhere.add(src.imageUrl);
+        if (hasActiveFilters(src.filters)) activeFilterSourceIds.add(src.id);
       })
     );
+    filterPoolRef.current?.prune(activeFilterSourceIds);
     loadedImagesRef.current.forEach((img, url) => {
       if (!activeUrls.has(url) && !referencedEverywhere.has(url)) {
+        img.onload = null;
+        img.onerror = null;
         img.src = '';
         loadedImagesRef.current.delete(url);
       }
@@ -394,8 +421,32 @@ export function StudioWorkspace({
       (screenStream && activeScene?.sources.some((s) => s.kind === 'screen' && s.visible)) ||
         (cameraStream && activeScene?.sources.some((s) => s.kind === 'camera' && s.visible))
     );
+    const hasTemporalFilter = Boolean(
+      activeScene?.sources.some((s) => {
+        if (!s.visible || !hasActiveFilters(s.filters)) return false;
+        const img =
+          s.kind === 'image' && s.imageUrl
+            ? loadedImagesRef.current.get(s.imageUrl)
+            : undefined;
+        const isImageLoaded = Boolean(img && img.complete && img.naturalWidth > 0);
+        const canAnimate = sourceCanAnimateTemporalFilters(
+          s.kind,
+          Boolean(screenStream),
+          Boolean(cameraStream),
+          isImageLoaded
+        );
+        if (!canAnimate) return false;
+        return s.filters!.some((f) => {
+          if (!f.enabled) return false;
+          if (f.type === 'vhs') return Number(f.params.jitter ?? 0) > 0;
+          if (f.type === 'film_grain') return Number(f.params.temporal ?? 0) > 0 && Number(f.params.intensity ?? 0) > 0;
+          if (f.type === 'glitch') return Number(f.params.frequency ?? 0) > 0 && Number(f.params.intensity ?? 0) > 0;
+          return false;
+        });
+      })
+    );
 
-    const drawFrame = () => {
+    const drawFrame = (timeSec = performance.now() / 1000) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext('2d', { alpha: false });
@@ -472,9 +523,35 @@ export function StudioWorkspace({
             ctx.fillStyle = '#05070B';
             ctx.fillRect(rx, ry, rw, rh);
             const filterStr = buildCanvasFilterString(source.effects);
-            if (filterStr !== 'none') ctx.filter = filterStr;
-            ctx.drawImage(vid, sx, sy, sw, sh, dx, dy, dw, dh);
-            if (filterStr !== 'none') ctx.filter = 'none';
+            if (hasActiveFilters(source.filters)) {
+              if (!filterPoolRef.current) filterPoolRef.current = new FilterBufferPool();
+              const filtered = filterPoolRef.current.processDrawable(
+                source.id,
+                vid,
+                sx,
+                sy,
+                sw,
+                sh,
+                dw,
+                dh,
+                source.filters!,
+                ecoMode,
+                timeSec,
+                filterStr,
+                false
+              );
+              if (filtered) {
+                ctx.drawImage(filtered, dx, dy, dw, dh);
+              } else {
+                if (filterStr !== 'none') ctx.filter = filterStr;
+                ctx.drawImage(vid, sx, sy, sw, sh, dx, dy, dw, dh);
+                if (filterStr !== 'none') ctx.filter = 'none';
+              }
+            } else {
+              if (filterStr !== 'none') ctx.filter = filterStr;
+              ctx.drawImage(vid, sx, sy, sw, sh, dx, dy, dw, dh);
+              if (filterStr !== 'none') ctx.filter = 'none';
+            }
           } else {
             ctx.fillStyle = '#0E141F';
             ctx.fillRect(rx, ry, rw, rh);
@@ -522,24 +599,81 @@ export function StudioWorkspace({
                 sh,
                 effects
               );
-              if (source.mirrored) {
-                ctx.translate(rx + rw, ry);
-                ctx.scale(-1, 1);
-                ctx.drawImage(keyed, dx - rx, dy - ry, dw, dh);
-              } else {
-                ctx.drawImage(keyed, dx, dy, dw, dh);
+              let cameraOut: CanvasImageSource = keyed;
+              if (hasActiveFilters(source.filters)) {
+                if (!filterPoolRef.current) filterPoolRef.current = new FilterBufferPool();
+                const filtered = filterPoolRef.current.processDrawable(
+                  source.id,
+                  keyed,
+                  0,
+                  0,
+                  keyed.width,
+                  keyed.height,
+                  dw,
+                  dh,
+                  source.filters!,
+                  ecoMode,
+                  timeSec,
+                  'none',
+                  Boolean(source.mirrored)
+                );
+                if (filtered) {
+                  ctx.drawImage(filtered, dx, dy, dw, dh);
+                  cameraOut = filtered;
+                }
+              }
+              if (cameraOut === keyed) {
+                if (source.mirrored) {
+                  ctx.translate(rx + rw, ry);
+                  ctx.scale(-1, 1);
+                  ctx.drawImage(keyed, dx - rx, dy - ry, dw, dh);
+                } else {
+                  ctx.drawImage(keyed, dx, dy, dw, dh);
+                }
               }
             } else {
               const filterStr = buildCanvasFilterString(effects);
-              if (filterStr !== 'none') ctx.filter = filterStr;
-              if (source.mirrored) {
-                ctx.translate(rx + rw, ry);
-                ctx.scale(-1, 1);
-                ctx.drawImage(vid, sx, sy, sw, sh, dx - rx, dy - ry, dw, dh);
+              if (hasActiveFilters(source.filters)) {
+                if (!filterPoolRef.current) filterPoolRef.current = new FilterBufferPool();
+                const filtered = filterPoolRef.current.processDrawable(
+                  source.id,
+                  vid,
+                  sx,
+                  sy,
+                  sw,
+                  sh,
+                  dw,
+                  dh,
+                  source.filters!,
+                  ecoMode,
+                  timeSec,
+                  filterStr,
+                  Boolean(source.mirrored)
+                );
+                if (filtered) {
+                  ctx.drawImage(filtered, dx, dy, dw, dh);
+                } else {
+                  if (filterStr !== 'none') ctx.filter = filterStr;
+                  if (source.mirrored) {
+                    ctx.translate(rx + rw, ry);
+                    ctx.scale(-1, 1);
+                    ctx.drawImage(vid, sx, sy, sw, sh, dx - rx, dy - ry, dw, dh);
+                  } else {
+                    ctx.drawImage(vid, sx, sy, sw, sh, dx, dy, dw, dh);
+                  }
+                  if (filterStr !== 'none') ctx.filter = 'none';
+                }
               } else {
-                ctx.drawImage(vid, sx, sy, sw, sh, dx, dy, dw, dh);
+                if (filterStr !== 'none') ctx.filter = filterStr;
+                if (source.mirrored) {
+                  ctx.translate(rx + rw, ry);
+                  ctx.scale(-1, 1);
+                  ctx.drawImage(vid, sx, sy, sw, sh, dx - rx, dy - ry, dw, dh);
+                } else {
+                  ctx.drawImage(vid, sx, sy, sw, sh, dx, dy, dw, dh);
+                }
+                if (filterStr !== 'none') ctx.filter = 'none';
               }
-              if (filterStr !== 'none') ctx.filter = 'none';
             }
           } else {
             ctx.fillStyle = '#151D2B';
@@ -557,9 +691,35 @@ export function StudioWorkspace({
           const img = loadedImagesRef.current.get(source.imageUrl);
           if (img && img.complete && img.naturalWidth > 0) {
             const filterStr = buildCanvasFilterString(source.effects);
-            if (filterStr !== 'none') ctx.filter = filterStr;
-            ctx.drawImage(img, rx, ry, rw, rh);
-            if (filterStr !== 'none') ctx.filter = 'none';
+            if (hasActiveFilters(source.filters)) {
+              if (!filterPoolRef.current) filterPoolRef.current = new FilterBufferPool();
+              const filtered = filterPoolRef.current.processDrawable(
+                source.id,
+                img,
+                0,
+                0,
+                img.naturalWidth,
+                img.naturalHeight,
+                rw,
+                rh,
+                source.filters!,
+                ecoMode,
+                timeSec,
+                filterStr,
+                false
+              );
+              if (filtered) {
+                ctx.drawImage(filtered, rx, ry, rw, rh);
+              } else {
+                if (filterStr !== 'none') ctx.filter = filterStr;
+                ctx.drawImage(img, rx, ry, rw, rh);
+                if (filterStr !== 'none') ctx.filter = 'none';
+              }
+            } else {
+              if (filterStr !== 'none') ctx.filter = filterStr;
+              ctx.drawImage(img, rx, ry, rw, rh);
+              if (filterStr !== 'none') ctx.filter = 'none';
+            }
           }
         } else if (source.kind === 'text') {
           ctx.fillStyle = source.bgColor || 'rgba(15, 23, 42, 0.88)';
@@ -597,10 +757,10 @@ export function StudioWorkspace({
     };
 
     // Always draw at least once so standby / edits reflect immediately
-    drawFrame();
+    drawFrame(performance.now() / 1000);
 
-    // If no live streams and not recording, no need to burn CPU on an animation loop
-    if (!hasLiveVideo && !isRecording) return;
+    // If no live streams, no temporal filters and not recording, no need to burn CPU on an animation loop
+    if (!hasLiveVideo && !hasTemporalFilter && !isRecording) return;
     // If studio is hidden in another tab and not recording, pause loop
     if (!isStudioVisible && !isRecording) return;
 
@@ -614,7 +774,7 @@ export function StudioWorkspace({
       if (document.hidden && !isRecording) return;
       if (timestamp - lastDraw < frameInterval * 0.9) return;
       lastDraw = timestamp;
-      drawFrame();
+      drawFrame(timestamp / 1000);
     };
 
     rafId = requestAnimationFrame(renderLoop);
@@ -624,6 +784,7 @@ export function StudioWorkspace({
     cameraStream,
     canvasRef,
     ecoMode,
+    imageLoadVersion,
     isRecording,
     isStudioVisible,
     profile.canvasHeight,
@@ -1441,6 +1602,18 @@ export function StudioWorkspace({
                       </div>
                     );
                   })()}
+
+                  {(selectedSource.kind === 'camera' ||
+                    selectedSource.kind === 'screen' ||
+                    selectedSource.kind === 'image') && (
+                    <SourceFiltersPanel
+                      sourceId={selectedSource.id}
+                      filters={selectedSource.filters || []}
+                      onChangeFilters={(nextFilters) =>
+                        updateSelectedSource({ filters: nextFilters })
+                      }
+                    />
+                  )}
 
                   {selectedSource.kind === 'text' && (
                     <div className="space-y-3 pt-1">
