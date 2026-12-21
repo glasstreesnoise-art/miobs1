@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::disk_space::{query_disk_space, MIN_FREE_BYTES_TO_START};
+use crate::disk_space::{query_disk_space, DiskSpaceInfo, MIN_FREE_BYTES_TO_START};
 use crate::encoders::{ffmpeg_command, probe_media_capabilities, strip_windows_verbatim_prefix};
 use crate::recording_engine::RecordingManifest;
 use crate::secrets::{redact_secret, validate_stream_key};
@@ -201,6 +201,25 @@ fn escape_tee_path(value: &str) -> String {
         .replace('|', "\\|")
         .replace('[', "\\[")
         .replace(']', "\\]")
+}
+
+fn check_free_space_for_stream_recording(
+    space_res: Result<DiskSpaceInfo, String>,
+) -> Result<(), String> {
+    let space = space_res.map_err(|err| {
+        format!(
+            "No se pudo verificar el espacio libre para grabación simultánea: {}",
+            err
+        )
+    })?;
+    if space.total_bytes > 0 && space.free_bytes < MIN_FREE_BYTES_TO_START {
+        return Err(format!(
+            "Espacio libre insuficiente para grabación simultánea ({} MB libres; se requieren al menos {} MB).",
+            space.free_bytes / (1024 * 1024),
+            MIN_FREE_BYTES_TO_START / (1024 * 1024)
+        ));
+    }
+    Ok(())
 }
 
 fn build_encoder_args(encoder_id: &str, cfg: &StreamConfig) -> Vec<String> {
@@ -458,10 +477,7 @@ impl StreamingManager {
                 }
                 std::fs::create_dir_all(&dir_path)
                     .map_err(|e| format!("No se pudo preparar la carpeta de grabación: {}", e))?;
-                let space = query_disk_space(&dir_path);
-                if space.free_bytes > 0 && space.free_bytes < MIN_FREE_BYTES_TO_START {
-                    return Err("Espacio libre insuficiente para grabación simultánea.".into());
-                }
+                check_free_space_for_stream_recording(query_disk_space(&dir_path))?;
 
                 let raw_name = cfg
                     .recording_filename
@@ -1039,5 +1055,39 @@ mod tests {
     fn escapes_tee_special_chars() {
         let escaped = escape_tee_path("C:\\Videos\\out:1[a]|b");
         assert_eq!(escaped, "C\\:\\\\Videos\\\\out\\:1\\[a\\]\\|b");
+    }
+
+    #[test]
+    fn checks_disk_space_result_safely_for_stream_recording() {
+        let make_info = |free_bytes: u64, total_bytes: u64| DiskSpaceInfo {
+            path: "C:\\Videos".into(),
+            free_bytes,
+            total_bytes,
+            low_space_warning: false,
+            critical: free_bytes < MIN_FREE_BYTES_TO_START,
+        };
+
+        assert!(check_free_space_for_stream_recording(Ok(make_info(
+            MIN_FREE_BYTES_TO_START,
+            10 * MIN_FREE_BYTES_TO_START
+        )))
+        .is_ok());
+
+        assert!(check_free_space_for_stream_recording(Ok(make_info(
+            MIN_FREE_BYTES_TO_START - 1,
+            10 * MIN_FREE_BYTES_TO_START
+        )))
+        .is_err());
+
+        // Disk completely full (total > 0, free == 0) must still be rejected
+        assert!(check_free_space_for_stream_recording(Ok(make_info(0, 1024 * 1024))).is_err());
+
+        // Unknown-capacity fallback (total == 0, free == 0) remains allowed
+        assert!(check_free_space_for_stream_recording(Ok(make_info(0, 0))).is_ok());
+
+        // Query failure must return an explicit error instead of panicking or ignoring
+        let err = check_free_space_for_stream_recording(Err("fallo statvfs".into()))
+            .expect_err("expected explicit error when disk query fails");
+        assert!(err.contains("fallo statvfs"));
     }
 }
