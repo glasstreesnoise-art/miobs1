@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+src-tauri/target/
+release-artifacts/
+src-tauri/resources/ffmpeg/*.exe
+src-tauri/resources/ffmpeg/LICENSE-FFMPEG.txt
+

@@ -36,6 +36,9 @@
     "longDescription": "Kadro Studio combina escenas, captura de pantalla y cámara, mezclador de audio y Mini DAW con insertos de efectos optimizado para equipos Windows 10 de 64 bits.",
     "publisher": "Kadro Studio",
     "category": "Video",
+    "resources": [
+      "resources/ffmpeg/*"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -48,7 +51,7 @@
       "digestAlgorithm": "sha256",
       "timestampUrl": "",
       "webviewInstallMode": {
-        "type": "downloadBootstrapper",
+        "type": "embedBootstrapper",
         "silent": true
       },
       "nsis": {

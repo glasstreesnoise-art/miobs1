@@ -12,7 +12,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::disk_space::{query_disk_space, MIN_FREE_BYTES_TO_START};
-use crate::encoders::{ffmpeg_binary_name, probe_media_capabilities};
+use crate::encoders::{ffmpeg_command, probe_media_capabilities, strip_windows_verbatim_prefix};
 use crate::recording_engine::RecordingManifest;
 use crate::secrets::{redact_secret, validate_stream_key};
 use crate::security::{resolve_confined_child, validate_no_traversal, write_bytes_atomic};
@@ -788,7 +788,7 @@ fn spawn_ffmpeg_stream(
     secret_for_redaction: &str,
     state_ref: Arc<Mutex<SharedStreamInner>>,
 ) -> Result<Child, String> {
-    let mut cmd = Command::new(ffmpeg_binary_name());
+    let mut cmd = ffmpeg_command();
     cmd.args([
         "-hide_banner",
         "-loglevel",
@@ -806,10 +806,11 @@ fn spawn_ffmpeg_stream(
     }
 
     if let Some(p) = part_path {
+        let clean_part = strip_windows_verbatim_prefix(p);
         let tee_spec = format!(
             "[f=flv:onfail=abort]{}|[f=matroska:onfail=ignore]{}",
             escape_tee_path(publish_url),
-            escape_tee_path(&p.to_string_lossy())
+            escape_tee_path(&clean_part.to_string_lossy())
         );
         cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-f", "tee", &tee_spec]);
     } else {

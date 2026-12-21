@@ -151,6 +151,27 @@ test('Tauri desktop config, least-privilege capabilities, icons, and Windows bui
   assert.ok(guide.includes('GPLv2+'));
   assert.ok(guide.includes('Windows DPAPI'));
   assert.ok(guide.includes('HKLM\\SOFTWARE\\ASIO'));
+
+  // Packaging checks for single-file Windows 10 NSIS installer
+  assert.deepEqual(conf.bundle.resources, ['resources/ffmpeg/*']);
+  assert.equal(conf.bundle.windows.webviewInstallMode.type, 'embedBootstrapper');
+  assert.equal(conf.bundle.windows.webviewInstallMode.silent, true);
+
+  const encodersRs = fs.readFileSync('src-tauri/src/encoders.rs', 'utf8');
+  assert.ok(encodersRs.includes('resolve_media_binary'));
+  assert.ok(encodersRs.includes('CREATE_NO_WINDOW'));
+  assert.ok(encodersRs.includes('strip_windows_verbatim_prefix'));
+
+  const notice = fs.readFileSync('src-tauri/resources/ffmpeg/FFMPEG_LICENSE_NOTICE.txt', 'utf8');
+  assert.ok(notice.includes('GPLv2'));
+
+  const workflow = fs.readFileSync('.github/workflows/build-windows.yml', 'utf8');
+  assert.ok(workflow.includes('runs-on: windows-latest'));
+  assert.ok(workflow.includes('FFmpeg-Builds/FFmpeg-Builds/releases/latest'));
+  assert.ok(!workflow.includes('ffmpeg-n7.1-latest-win64-gpl-7.1.zip'));
+  assert.ok(workflow.includes('KadroStudio-Setup.exe'));
+  assert.ok(workflow.includes('softprops/action-gh-release@v2'));
+  assert.ok(workflow.includes('cargo test --manifest-path src-tauri/Cargo.toml'));
 });
 
 test('Real FFmpeg RTMPS/TLS loopback handshake performs encrypted transport (self-signed local server, NOT YouTube)', async () => {

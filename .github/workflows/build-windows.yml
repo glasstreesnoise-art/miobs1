@@ -1,0 +1,175 @@
+name: Build Windows 10 Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Publicar el instalador en GitHub Releases'
+        required: false
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Tag de la versión (ej. v0.2.0)'
+        required: false
+        type: string
+        default: 'v0.2.0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-nsis:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Configurar Rust estable (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache de compilación Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri -> target'
+
+      - name: Instalar dependencias Node.js
+        shell: pwsh
+        run: |
+          if (Test-Path 'package-lock.json') {
+            npm ci
+          } else {
+            npm install --no-audit --no-fund
+          }
+
+      - name: Descargar e incluir FFmpeg y FFprobe oficiales (Windows x64)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headers = @{ 'User-Agent' = 'kadro-studio-ci'; 'Authorization' = "Bearer $env:GH_TOKEN" }
+          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest' -Headers $headers
+
+          $asset = $release.assets |
+            Where-Object { $_.name -match '^ffmpeg-n\d+\.\d+-latest-win64-gpl-\d+\.\d+\.zip$' } |
+            Sort-Object name -Descending |
+            Select-Object -First 1
+
+          if (-not $asset) {
+            $asset = $release.assets |
+              Where-Object { $_.name -eq 'ffmpeg-master-latest-win64-gpl.zip' } |
+              Select-Object -First 1
+          }
+          if (-not $asset) {
+            throw 'No se encontró un paquete oficial win64-gpl de FFmpeg en FFmpeg-Builds.'
+          }
+
+          Write-Host "Descargando $($asset.name)..."
+          $zipPath = Join-Path $env:RUNNER_TEMP 'ffmpeg-win64.zip'
+          $extractDir = Join-Path $env:RUNNER_TEMP 'ffmpeg-extract'
+          $destDir = 'src-tauri/resources/ffmpeg'
+
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing
+
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          $root = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
+          if (-not $root) { throw 'No se encontró la carpeta raíz dentro del ZIP de FFmpeg.' }
+
+          Copy-Item -Path (Join-Path $root.FullName 'bin/ffmpeg.exe') -Destination $destDir -Force
+          Copy-Item -Path (Join-Path $root.FullName 'bin/ffprobe.exe') -Destination $destDir -Force
+          if (Test-Path (Join-Path $root.FullName 'LICENSE.txt')) {
+            Copy-Item -Path (Join-Path $root.FullName 'LICENSE.txt') -Destination (Join-Path $destDir 'LICENSE-FFMPEG.txt') -Force
+          }
+
+          # Verificar que ambos binarios sean ejecutables reales en Windows x64
+          & (Join-Path $destDir 'ffmpeg.exe') -version | Select-Object -First 1
+          & (Join-Path $destDir 'ffprobe.exe') -version | Select-Object -First 1
+
+      - name: Ejecutar pruebas TypeScript y verificación de tipos
+        run: |
+          npm test
+          npm run lint
+
+      - name: Compilar frontend web (Vite)
+        run: npm run build
+
+      - name: Ejecutar pruebas unitarias Rust en Windows x64
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Compilar instalador NSIS (Tauri 2)
+        run: npm run tauri:build
+
+      - name: Preparar KadroStudio-Setup.exe y SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nsisDir = 'src-tauri/target/release/bundle/nsis'
+          $setupExe = Get-ChildItem -Path $nsisDir -Filter '*-setup.exe' | Select-Object -First 1
+          if (-not $setupExe) {
+            throw "No se encontró el instalador NSIS en $nsisDir."
+          }
+          $outDir = 'release-artifacts'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $finalExe = Join-Path $outDir 'KadroStudio-Setup.exe'
+          Copy-Item -Path $setupExe.FullName -Destination $finalExe -Force
+
+          $hash = (Get-FileHash -Path $finalExe -Algorithm SHA256).Hash.ToLower()
+          "$hash  KadroStudio-Setup.exe" | Set-Content -Path (Join-Path $outDir 'KadroStudio-Setup.exe.sha256') -Encoding ASCII
+          $sizeMb = [math]::Round((Get-Item $finalExe).Length / 1MB, 2)
+          Write-Host "Instalador generado: $finalExe ($sizeMb MB)"
+          Write-Host "SHA-256: $hash"
+
+      - name: Subir artefacto KadroStudio-Setup.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: KadroStudio-Setup-Windows-x64
+          path: |
+            release-artifacts/KadroStudio-Setup.exe
+            release-artifacts/KadroStudio-Setup.exe.sha256
+          if-no-files-found: error
+
+      - name: Publicar versión en GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          name: Kadro Studio ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }} (Windows 10 x64)
+          generate_release_notes: false
+          body: |
+            ### Instalación en Windows 10 x64
+            1. Descargá **KadroStudio-Setup.exe**.
+            2. Hacé doble clic para instalar (no requiere permisos de administrador ni instalar Node.js, Rust ni FFmpeg).
+            3. Abrí **Kadro Studio** desde el acceso directo del escritorio.
+
+            ### Dependencias incluidas automáticamente
+            - **FFmpeg + FFprobe (Windows x64, FFmpeg-Builds GPL estático)** incluidos junto a la aplicación (`resources/ffmpeg/`), con aviso de licencia GPLv2+ (`LICENSE-FFMPEG.txt`).
+            - **Microsoft WebView2 Runtime** (bootstrapper integrado en el instalador; se instala silenciosamente si falta).
+            - **Windows DPAPI** nativo para proteger claves de transmisión RTMP/RTMPS.
+
+            ### Hardware de referencia
+            - Windows 10 x64, Intel Core i3-6100U, 6 GB RAM, Intel HD Graphics 520.
+            - Intel Quick Sync (`h264_qsv`) **no se fuerza**: Kadro Studio ejecuta una autoprueba real de 2 fotogramas y usa `libx264` como respaldo si Quick Sync no está disponible.
+          files: |
+            release-artifacts/KadroStudio-Setup.exe
+            release-artifacts/KadroStudio-Setup.exe.sha256

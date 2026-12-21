@@ -1,0 +1,21 @@
+FFmpeg — Aviso de distribución y licencia (Kadro Studio para Windows 10 x64)
+=============================================================================
+
+Cuando el instalador de Kadro Studio incluye `ffmpeg.exe` y `ffprobe.exe`
+compilados desde el proyecto oficial FFmpeg-Builds (`win64-gpl`, con
+soporte `libx264` y `aac`), dichos binarios se distribuyen como ejecutables
+independientes bajo los términos de la licencia GNU GPLv2 o posterior.
+
+Fuente oficial de los binarios y sus recetas de compilación:
+- https://github.com/FFmpeg-Builds/FFmpeg-Builds
+- https://ffmpeg.org/download.html
+- https://www.videolan.org/developers/x264.html
+
+El texto completo de la licencia original (`LICENSE.txt`) incluido en el
+paquete oficial de FFmpeg se copia en esta misma carpeta durante la
+compilación automatizada para Windows.
+
+Nota técnica: Kadro Studio invoca `ffmpeg.exe` como proceso externo separado
+y realiza una autoprueba real de 2 fotogramas antes de habilitar Intel Quick
+Sync (`h264_qsv`), manteniendo el respaldo `libx264` por CPU si la GPU no es
+compatible.

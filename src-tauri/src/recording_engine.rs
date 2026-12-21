@@ -5,14 +5,14 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::disk_space::{query_disk_space, LOW_SPACE_WARNING_BYTES, MIN_FREE_BYTES_TO_START};
-use crate::encoders::ffmpeg_binary_name;
+use crate::encoders::{ffmpeg_command, strip_windows_verbatim_prefix};
 use crate::security::{
     resolve_confined_child, sanitize_basename, validate_no_traversal, write_bytes_atomic,
 };
@@ -200,7 +200,7 @@ fn spawn_ffmpeg_pipe(
     audio_bitrate_kbps: u32,
     sample_rate_hz: u32,
 ) -> Result<Child, String> {
-    let mut cmd = Command::new(ffmpeg_binary_name());
+    let mut cmd = ffmpeg_command();
     cmd.args([
         "-hide_banner",
         "-loglevel",
@@ -255,7 +255,8 @@ fn spawn_ffmpeg_pipe(
         }
     }
 
-    cmd.arg(part_path)
+    let clean_part = strip_windows_verbatim_prefix(part_path);
+    cmd.arg(&clean_part)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -280,8 +281,10 @@ impl RecordingManager {
         }
         fs::create_dir_all(&dir_candidate)
             .map_err(|e| format!("No se pudo crear la carpeta de grabación: {}", e))?;
-        let canonical_dir = fs::canonicalize(&dir_candidate)
-            .map_err(|_| "No se pudo verificar la carpeta de grabación.".to_string())?;
+        let canonical_dir = strip_windows_verbatim_prefix(
+            &fs::canonicalize(&dir_candidate)
+                .map_err(|_| "No se pudo verificar la carpeta de grabación.".to_string())?,
+        );
 
         let space = query_disk_space(&canonical_dir)?;
         if space.total_bytes > 0 && space.free_bytes < MIN_FREE_BYTES_TO_START {
@@ -705,7 +708,9 @@ pub fn recover_incomplete_recording(manifest_path_raw: &str) -> Result<RecoverRe
     let recovered_name = sanitize_basename(&format!("{}_recuperado.mkv", stem))?;
     let recovered_path = resolve_confined_child(parent, &recovered_name, &["mkv"])?;
 
-    let remux_status = Command::new(ffmpeg_binary_name())
+    let clean_part = strip_windows_verbatim_prefix(&part_path);
+    let clean_recovered = strip_windows_verbatim_prefix(&recovered_path);
+    let remux_status = ffmpeg_command()
         .args([
             "-hide_banner",
             "-loglevel",
@@ -717,9 +722,9 @@ pub fn recover_incomplete_recording(manifest_path_raw: &str) -> Result<RecoverRe
             "+genpts",
             "-i",
         ])
-        .arg(&part_path)
+        .arg(&clean_part)
         .args(["-c", "copy", "-f", "matroska"])
-        .arg(&recovered_path)
+        .arg(&clean_recovered)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

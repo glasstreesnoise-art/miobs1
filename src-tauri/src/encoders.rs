@@ -2,6 +2,7 @@
 //! Never assumes Intel Quick Sync (or any GPU encoder) works just because it is listed;
 //! performs a real 2-frame null encode self-test before marking an encoder usable.
 
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
@@ -85,16 +86,73 @@ const CANDIDATES: &[CandidateEncoder] = &[
     },
 ];
 
-pub fn ffmpeg_binary_name() -> &'static str {
-    "ffmpeg"
+/// Strips Windows extended-length verbatim drive prefixes (`\\?\C:\...`)
+/// before passing paths to FFmpeg muxers such as `-f tee`.
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
-pub fn ffprobe_binary_name() -> &'static str {
-    "ffprobe"
+/// Resolves a media tool binary (`ffmpeg` or `ffprobe`), preferring copies bundled
+/// inside the installed desktop application before falling back to system `PATH`.
+pub fn resolve_media_binary(base_name: &str) -> PathBuf {
+    let exe_filename = if cfg!(target_os = "windows") {
+        format!("{}.exe", base_name)
+    } else {
+        base_name.to_string()
+    };
+
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(exe_dir) = current_exe.parent() {
+            let candidates = [
+                exe_dir.join("resources").join("ffmpeg").join(&exe_filename),
+                exe_dir.join("ffmpeg").join(&exe_filename),
+                exe_dir.join(&exe_filename),
+            ];
+            for candidate in candidates {
+                if candidate.is_file() {
+                    return strip_windows_verbatim_prefix(&candidate);
+                }
+            }
+        }
+    }
+
+    PathBuf::from(exe_filename)
 }
 
-fn check_binary_version(bin: &str) -> Option<String> {
-    let out = Command::new(bin)
+/// Builds a `std::process::Command` for `ffmpeg` or `ffprobe` using the bundled binary
+/// when available and hiding console windows on Windows release builds.
+pub fn media_command(base_name: &str) -> Command {
+    let mut cmd = Command::new(resolve_media_binary(base_name));
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+pub fn ffmpeg_command() -> Command {
+    media_command("ffmpeg")
+}
+
+#[allow(dead_code)]
+pub fn ffprobe_command() -> Command {
+    media_command("ffprobe")
+}
+
+fn check_binary_version(base_name: &str) -> Option<String> {
+    let out = media_command(base_name)
         .arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -114,7 +172,7 @@ fn check_binary_version(bin: &str) -> Option<String> {
 }
 
 fn run_two_frame_self_test(candidate: &CandidateEncoder) -> (bool, String) {
-    let mut cmd = Command::new(ffmpeg_binary_name());
+    let mut cmd = ffmpeg_command();
     cmd.args([
         "-hide_banner",
         "-loglevel",
@@ -145,8 +203,8 @@ fn run_two_frame_self_test(candidate: &CandidateEncoder) -> (bool, String) {
                 .unwrap_or("No se pudo inicializar el codificador.")
                 .trim()
                 .to_string();
-            let concise = if err.len() > 160 {
-                format!("{}...", &err[..157])
+            let concise = if err.chars().count() > 160 {
+                format!("{}...", err.chars().take(157).collect::<String>())
             } else {
                 err
             };
@@ -157,10 +215,10 @@ fn run_two_frame_self_test(candidate: &CandidateEncoder) -> (bool, String) {
 }
 
 pub fn probe_media_capabilities() -> MediaCapabilitiesReport {
-    let Some(version) = check_binary_version(ffmpeg_binary_name()) else {
+    let Some(version) = check_binary_version("ffmpeg") else {
         return MediaCapabilitiesReport {
             ffmpeg_available: false,
-            ffprobe_available: check_binary_version(ffprobe_binary_name()).is_some(),
+            ffprobe_available: check_binary_version("ffprobe").is_some(),
             ffmpeg_version: "No instalado".into(),
             encoders: Vec::new(),
             recommended_encoder_id: "webview_mediarecorder".into(),
@@ -170,8 +228,8 @@ pub fn probe_media_capabilities() -> MediaCapabilitiesReport {
         };
     };
 
-    let ffprobe_available = check_binary_version(ffprobe_binary_name()).is_some();
-    let encoders_out = Command::new(ffmpeg_binary_name())
+    let ffprobe_available = check_binary_version("ffprobe").is_some();
+    let encoders_out = ffmpeg_command()
         .args(["-hide_banner", "-encoders"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
