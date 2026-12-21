@@ -1,6 +1,6 @@
 [package]
 name = "kadro-studio"
-version = "0.2.0"
+version = "0.2.1"
 description = "Kadro Studio — Estudio de captura, mezcla y Mini DAW adaptado a Windows 10 x64"
 authors = ["Kadro Studio"]
 edition = "2021"

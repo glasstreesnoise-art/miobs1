@@ -28,7 +28,7 @@ npm run tauri:build
 Salida esperada:
 
 - Ejecutable: `src-tauri\target\release\kadro-studio.exe`
-- Instalador NSIS (x64, por usuario, sin permisos de administrador): `src-tauri\target\release\bundle\nsis\Kadro Studio_0.2.0_x64-setup.exe`
+- Instalador NSIS (x64, por usuario, sin permisos de administrador): `src-tauri\target\release\bundle\nsis\Kadro Studio_0.2.1_x64-setup.exe`
 
 ## 4. Pruebas unitarias de seguridad en Rust
 

@@ -1626,6 +1626,12 @@ export default function App() {
           recordingContainer={recordingContainer}
           onChangeRecordingContainer={setRecordingContainer}
           qsvStatus={mediaCaps?.qsvStatus ?? null}
+          onToggleRecording={() => void handleToggleRecording()}
+          recordingsCount={recordings.length}
+          onOpenRecordings={() => setActiveTab('recordings')}
+          onOpenStreaming={() => setActiveTab('streaming')}
+          onOpenDiagnostics={() => setActiveTab('diagnostics')}
+          isDesktop={isDesktop}
         />
       </div>
 

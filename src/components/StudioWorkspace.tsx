@@ -1,13 +1,19 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowDown,
   ArrowUp,
   AudioWaveform,
   Camera,
   CameraOff,
+  ChevronDown,
+  ChevronUp,
+  Circle,
   Eye,
   EyeOff,
+  FolderOpen,
   Image as ImageIcon,
+  Layers,
   Lock,
   Maximize2,
   Mic,
@@ -15,11 +21,15 @@ import {
   Minimize2,
   Monitor,
   MonitorOff,
+  PanelRightClose,
+  PanelRightOpen,
   Pause,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   SlidersHorizontal,
+  Square,
   Trash2,
   Type,
   Unlock,
@@ -91,6 +101,12 @@ interface StudioWorkspaceProps {
   recordingContainer?: RecordingContainer;
   onChangeRecordingContainer?: (container: RecordingContainer) => void;
   qsvStatus?: string | null;
+  onToggleRecording?: () => void;
+  recordingsCount?: number;
+  onOpenRecordings?: () => void;
+  onOpenStreaming?: () => void;
+  onOpenDiagnostics?: () => void;
+  isDesktop?: boolean;
 }
 
 const STAGE_LABEL: Record<PipelineStageState, string> = {
@@ -107,6 +123,30 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatDuration(totalSec: number): string {
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+function renderSourceIcon(kind: SceneSource['kind']) {
+  switch (kind) {
+    case 'screen':
+      return <Monitor className="w-3.5 h-3.5 text-slate-400 shrink-0" />;
+    case 'camera':
+      return <Camera className="w-3.5 h-3.5 text-blue-400 shrink-0" />;
+    case 'text':
+      return <Type className="w-3.5 h-3.5 text-slate-300 shrink-0" />;
+    case 'image':
+      return <ImageIcon className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
+    case 'color':
+    default:
+      return <Layers className="w-3.5 h-3.5 text-slate-500 shrink-0" />;
+  }
 }
 
 // Direct-DOM VU meter to avoid 15-20Hz React re-renders on low-spec CPUs
@@ -143,7 +183,7 @@ function AudioMeterBar({
       const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
       if (barRef.current) {
         barRef.current.style.width = `${pct.toFixed(1)}%`;
-        barRef.current.className = `h-full ${
+        barRef.current.className = `h-full transition-[width] duration-75 ${
           db > -6 ? 'bg-red-500' : db > -18 ? 'bg-amber-400' : 'bg-emerald-500'
         }`;
       }
@@ -156,29 +196,33 @@ function AudioMeterBar({
   }, [channel.active, channel.id, channel.muted, isStudioVisible, pauseMeters, readAudioDb]);
 
   return (
-    <>
+    <div className="space-y-1">
       <div className="flex items-center justify-between text-xs gap-2">
         <span className="font-medium text-slate-200 truncate">
           {channel.label}
           {!channel.active && (
-            <span className="text-slate-500 font-normal ml-1.5">(inactivo)</span>
+            <span className="text-slate-500 font-normal ml-1.5 text-[11px]">· inactivo</span>
           )}
         </span>
         <span
           ref={labelRef}
-          className="font-mono tabular-nums text-slate-400 shrink-0"
+          className="font-mono tabular-nums text-[11px] text-slate-300 shrink-0"
         >
           {channel.muted ? 'Silenciado' : '-60 dB'}
         </span>
       </div>
-      <div className="h-2 w-full bg-[#070A10] border border-slate-800 rounded-sm overflow-hidden">
+      <div className="relative h-3 w-full bg-[#070A10] border border-slate-800 rounded-sm overflow-hidden">
         <div
           ref={barRef}
           className="h-full bg-emerald-500"
           style={{ width: '0%' }}
         />
+        {/* Subtle dB reference markers (-30 dB, -18 dB, -6 dB) */}
+        <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 left-[50%] w-px bg-slate-900/70" />
+        <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 left-[70%] w-px bg-slate-900/70" />
+        <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 left-[90%] w-px bg-slate-900/70" />
       </div>
-    </>
+    </div>
   );
 }
 
@@ -226,6 +270,12 @@ export function StudioWorkspace({
   recordingContainer = 'webm',
   onChangeRecordingContainer,
   qsvStatus = null,
+  onToggleRecording,
+  recordingsCount = 0,
+  onOpenRecordings,
+  onOpenStreaming,
+  onOpenDiagnostics,
+  isDesktop = false,
 }: StudioWorkspaceProps) {
   const activeScene = scenes.find((s) => s.id === activeSceneId) || scenes[0];
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
@@ -233,6 +283,8 @@ export function StudioWorkspace({
   const [projectorMode, setProjectorMode] = useState(false);
   const [newSceneName, setNewSceneName] = useState('');
   const [showAddSceneInput, setShowAddSceneInput] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [showEngineDetails, setShowEngineDetails] = useState(false);
 
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
   const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -700,15 +752,17 @@ export function StudioWorkspace({
 
   const viewportBoxRef = useRef<HTMLDivElement | null>(null);
 
+  const visibleSourcesCount = activeScene?.sources.filter((s) => s.visible).length || 0;
+
   return (
-    <div className="flex-1 flex flex-col min-h-0 overflow-y-auto">
-      {/* Studio Quick Capture Toolbar */}
-      <div className="border-b border-slate-800/80 bg-[#101622] px-6 py-2.5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-2">
+    <div className="flex-1 flex flex-col min-h-0 overflow-y-auto xl:overflow-hidden">
+      {/* Studio Quick Capture & Source Toolbar */}
+      <div className="border-b border-slate-800/80 bg-[#101622] px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={onToggleScreen}
-            className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
               screenStream
                 ? 'bg-emerald-950/60 border-emerald-700/70 text-emerald-300 hover:bg-emerald-950'
                 : 'bg-slate-800/70 border-slate-700 text-slate-200 hover:bg-slate-800'
@@ -721,7 +775,7 @@ export function StudioWorkspace({
           <button
             type="button"
             onClick={onToggleCamera}
-            className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
               cameraStream
                 ? 'bg-emerald-950/60 border-emerald-700/70 text-emerald-300 hover:bg-emerald-950'
                 : 'bg-slate-800/70 border-slate-700 text-slate-200 hover:bg-slate-800'
@@ -734,7 +788,7 @@ export function StudioWorkspace({
           <button
             type="button"
             onClick={onToggleMic}
-            className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
               micActive
                 ? 'bg-emerald-950/60 border-emerald-700/70 text-emerald-300 hover:bg-emerald-950'
                 : 'bg-slate-800/70 border-slate-700 text-slate-200 hover:bg-slate-800'
@@ -747,7 +801,7 @@ export function StudioWorkspace({
           <button
             type="button"
             onClick={onToggleDaw}
-            className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
               dawActive
                 ? 'bg-emerald-950/60 border-emerald-700/70 text-emerald-300 hover:bg-emerald-950'
                 : 'bg-slate-800/70 border-slate-700 text-slate-200 hover:bg-slate-800'
@@ -757,12 +811,12 @@ export function StudioWorkspace({
             <span>{dawActive ? 'Placa / DAW activa' : 'Conectar placa / DAW'}</span>
           </button>
 
-          <span className="h-4 w-px bg-slate-800 mx-1 hidden sm:inline-block" />
+          <span className="h-4 w-px bg-slate-800 mx-0.5 hidden sm:inline-block" />
 
           <button
             type="button"
             onClick={addTextOverlay}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-slate-800/50 border border-slate-700/80 text-slate-300 hover:text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-slate-800/50 border border-slate-700/80 text-slate-300 hover:text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
           >
             <Type className="w-3.5 h-3.5" />
             <span>Agregar rótulo</span>
@@ -771,7 +825,7 @@ export function StudioWorkspace({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-slate-800/50 border border-slate-700/80 text-slate-300 hover:text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-slate-800/50 border border-slate-700/80 text-slate-300 hover:text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
           >
             <ImageIcon className="w-3.5 h-3.5" />
             <span>Agregar imagen</span>
@@ -785,19 +839,19 @@ export function StudioWorkspace({
           />
         </div>
 
-        {/* Clean unboxed profile metadata + 1-click Modo Eco */}
-        <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
+        {/* Clean unboxed profile metadata + Modo Eco + Inspector toggle */}
+        <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-400">
           <button
             type="button"
             onClick={onToggleEcoMode}
             title="Reduce resolución, FPS y uso de CPU para PCs modestas o sesiones con Cubase 5"
-            className={`px-2.5 py-1 rounded border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`px-2 py-1 rounded border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               ecoMode
                 ? 'bg-emerald-950/60 border-emerald-700/70 text-emerald-300'
                 : 'bg-slate-800/60 border-slate-700 text-slate-300 hover:text-white'
             }`}
           >
-            {ecoMode ? 'Modo Eco activo' : 'Activar Modo Eco'}
+            {ecoMode ? 'Modo Eco' : 'Activar Eco'}
           </button>
           {ecoMode && (
             <button
@@ -809,28 +863,45 @@ export function StudioWorkspace({
               {ecoResolution === '540p' ? '540p (i3)' : '720p'}
             </button>
           )}
-          <span aria-hidden="true">·</span>
-          <span className="font-mono tabular-nums text-slate-300">
-            {profile.outputWidth} × {profile.outputHeight}
+          <span aria-hidden="true" className="hidden md:inline">·</span>
+          <span className="font-mono tabular-nums text-slate-300 hidden md:inline">
+            {profile.outputWidth}×{profile.outputHeight}
           </span>
-          <span aria-hidden="true">·</span>
-          <span className="font-mono tabular-nums">{profile.fps} fps</span>
-          <span aria-hidden="true">·</span>
-          <span className="truncate max-w-[180px]">{profile.encoderLabel}</span>
-          <span aria-hidden="true">·</span>
+          <span aria-hidden="true" className="hidden md:inline">·</span>
+          <span className="font-mono tabular-nums hidden md:inline">{profile.fps} fps</span>
+          <span aria-hidden="true" className="hidden lg:inline">·</span>
+          <span className="truncate max-w-[140px] hidden lg:inline">{profile.encoderLabel}</span>
           <button
             type="button"
             onClick={onOpenWizard}
             className="inline-flex items-center gap-1 text-blue-400 hover:text-blue-300 font-medium whitespace-nowrap shrink-0"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>Ajustar perfil</span>
+            <span>Perfil</span>
+          </button>
+          <span className="h-4 w-px bg-slate-800" />
+          <button
+            type="button"
+            onClick={() => setInspectorOpen((v) => !v)}
+            aria-expanded={inspectorOpen}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              inspectorOpen
+                ? 'bg-blue-600/20 border-blue-500/50 text-blue-200'
+                : 'bg-slate-800/60 border-slate-700 text-slate-200 hover:bg-slate-800'
+            }`}
+          >
+            {inspectorOpen ? (
+              <PanelRightClose className="w-3.5 h-3.5" />
+            ) : (
+              <PanelRightOpen className="w-3.5 h-3.5" />
+            )}
+            <span>Propiedades</span>
           </button>
         </div>
       </div>
 
       {captureError && (
-        <div className="bg-amber-950/50 border-b border-amber-700/60 px-6 py-2.5 flex items-center justify-between gap-4 text-xs text-amber-200">
+        <div className="bg-amber-950/50 border-b border-amber-700/60 px-4 py-2 flex items-center justify-between gap-4 text-xs text-amber-200 shrink-0">
           <span>{captureError}</span>
           <button
             type="button"
@@ -842,597 +913,579 @@ export function StudioWorkspace({
         </div>
       )}
 
-      {/* Main Studio Area: Center Canvas + Right Inspector */}
-      <div className="flex-1 grid grid-cols-1 xl:grid-cols-[1fr_320px] min-h-0">
-        {/* Left/Center Column: Viewport + Bottom OBS Docks */}
-        <div className="flex flex-col min-w-0 border-r border-slate-800/80">
-          {/* Canvas Preview Stage */}
-          <div className="bg-[#070A10] px-6 py-5 flex flex-col items-center justify-center border-b border-slate-800/80">
-            <div className="w-full max-w-4xl">
-              <div className="flex items-center justify-between mb-2 text-xs text-slate-400">
-                <div className="flex items-center gap-2">
-                  <span className="font-medium text-slate-200">
-                    Escena activa: {activeScene?.name}
+      {/* Upper Stage: Maximized Preview + Collapsible Contextual Properties Inspector */}
+      <div className="flex-1 min-h-[260px] flex flex-col lg:flex-row border-b border-slate-800/80 overflow-hidden">
+        {/* Dominant Center Preview Stage */}
+        <div className="flex-1 min-w-0 min-h-0 bg-[#070A10] px-4 pt-2 pb-3 flex flex-col">
+          <div className="flex items-center justify-between gap-4 mb-1.5 text-xs text-slate-400 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="font-medium text-slate-200 truncate">
+                {activeScene?.name}
+              </span>
+              {selectedSource && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-blue-300 truncate max-w-[180px]">
+                    {selectedSource.name}
                   </span>
-                  {isRecording && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="text-red-400 font-medium">
-                        {isPaused ? 'Grabación en pausa' : 'Grabando'}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums text-slate-300">
-                        {formatBytes(recordedBytes)}
-                      </span>
-                    </>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-4">
-                  {isRecording && (
+                  {!inspectorOpen && (
                     <button
                       type="button"
-                      onClick={onTogglePause}
-                      className="inline-flex items-center gap-1.5 text-slate-300 hover:text-white font-medium"
+                      onClick={() => setInspectorOpen(true)}
+                      className="text-[11px] text-blue-400 hover:text-blue-300 font-medium whitespace-nowrap shrink-0"
                     >
-                      {isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-                      <span>{isPaused ? 'Reanudar' : 'Pausar'}</span>
+                      Editar propiedades
                     </button>
                   )}
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={showSafeMargins}
-                      onChange={(e) => setShowSafeMargins(e.target.checked)}
-                      className="rounded border-slate-600 bg-slate-900 text-blue-600 focus:ring-blue-500"
-                    />
-                    <span>Guías de encuadre</span>
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setProjectorMode((p) => !p)}
-                    className="inline-flex items-center gap-1.5 text-slate-300 hover:text-white font-medium whitespace-nowrap"
-                    title="Muestra solo el lienzo limpio para compartir en YouTube Web / StreamYard"
-                  >
-                    {projectorMode ? (
-                      <Minimize2 className="w-3.5 h-3.5" />
-                    ) : (
-                      <Maximize2 className="w-3.5 h-3.5" />
-                    )}
-                    <span>{projectorMode ? 'Salir de proyector' : 'Ventana limpia'}</span>
-                  </button>
-                </div>
-              </div>
+                </>
+              )}
+              {isRecording && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-red-400 font-medium whitespace-nowrap">
+                    {isPaused ? 'En pausa' : 'Grabando'}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                    {formatDuration(recordingSeconds)} · {formatBytes(recordedBytes)}
+                  </span>
+                </>
+              )}
+            </div>
 
-              {/* 16:9 Canvas Wrapper (or full viewport in clean projector mode) */}
-              <div
-                ref={viewportBoxRef}
-                onClick={() => setSelectedSourceId(null)}
-                className={
-                  projectorMode
-                    ? 'fixed inset-0 z-50 bg-black flex items-center justify-center p-4 select-none'
-                    : 'relative w-full aspect-video bg-[#05070B] border border-slate-800 rounded-md overflow-hidden select-none'
-                }
-              >
-                {projectorMode && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setProjectorMode(false);
-                    }}
-                    className="absolute top-4 right-4 z-50 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-900/80 hover:bg-slate-800 text-slate-200 border border-slate-700 rounded-md"
-                  >
-                    <Minimize2 className="w-3.5 h-3.5" />
-                    <span>Salir de ventana limpia</span>
-                  </button>
-                )}
-
-                <canvas
-                  ref={canvasRef}
-                  className={
-                    projectorMode
-                      ? 'max-w-full max-h-full aspect-video object-contain'
-                      : 'w-full h-full block object-contain'
-                  }
+            <div className="flex items-center gap-3 shrink-0">
+              {isRecording && (
+                <button
+                  type="button"
+                  onClick={onTogglePause}
+                  className="inline-flex items-center gap-1 text-slate-300 hover:text-white font-medium whitespace-nowrap"
+                >
+                  {isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                  <span>{isPaused ? 'Reanudar' : 'Pausar'}</span>
+                </button>
+              )}
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={showSafeMargins}
+                  onChange={(e) => setShowSafeMargins(e.target.checked)}
+                  className="rounded border-slate-600 bg-slate-900 text-blue-600 focus:ring-blue-500"
                 />
-
-                {/* Safe margin guide overlay (not recorded) */}
-                {showSafeMargins && !projectorMode && (
-                  <div className="pointer-events-none absolute inset-[5%] border border-dashed border-slate-400/35" />
+                <span>Guías de encuadre</span>
+              </label>
+              <button
+                type="button"
+                onClick={() => setProjectorMode((p) => !p)}
+                className="inline-flex items-center gap-1.5 text-slate-300 hover:text-white font-medium whitespace-nowrap"
+                title="Muestra solo el lienzo limpio para compartir en YouTube Web / StreamYard"
+              >
+                {projectorMode ? (
+                  <Minimize2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5" />
                 )}
-
-                {/* Interactive selection & drag handles overlay (hidden in projector mode) */}
-                {!projectorMode && (
-                  <div className="absolute inset-0">
-                    {[...(activeScene?.sources || [])].reverse().map((src) => {
-                      if (!src.visible) return null;
-                      const isSelected = selectedSourceId === src.id;
-                      return (
-                        <div
-                          key={src.id}
-                          onPointerDown={(e) => handleOverlayPointerDown(e, src)}
-                          onPointerMove={(e) =>
-                            handleOverlayPointerMove(e, viewportBoxRef.current)
-                          }
-                          onPointerUp={handleOverlayPointerUp}
-                          style={{
-                            left: `${src.x * 100}%`,
-                            top: `${src.y * 100}%`,
-                            width: `${src.w * 100}%`,
-                            height: `${src.h * 100}%`,
-                          }}
-                          className={`absolute transition-shadow ${
-                            src.locked ? 'cursor-default' : 'cursor-move'
-                          } ${
-                            isSelected
-                              ? 'ring-2 ring-blue-500 bg-blue-500/5'
-                              : 'hover:ring-1 hover:ring-slate-400/50'
-                          }`}
-                        >
-                          {isSelected && (
-                            <span className="absolute -top-6 left-0 px-1.5 py-0.5 text-[11px] font-medium bg-blue-600 text-white rounded-sm whitespace-nowrap pointer-events-none">
-                              {src.name}
-                            </span>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+                <span>{projectorMode ? 'Salir de proyector' : 'Ventana limpia'}</span>
+              </button>
             </div>
           </div>
 
-          {/* OBS-style Bottom Docks: Escenas | Fuentes | Mezclador de Audio */}
-          <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-slate-800/80 bg-[#0E131D] flex-1 min-h-[250px]">
-            {/* Dock 1: Escenas */}
-            <section className="p-4 flex flex-col min-h-0">
-              <div className="flex items-center justify-between mb-3">
-                <h2 className="text-xs font-semibold tracking-wide text-slate-300">
-                  Escenas
-                </h2>
+          {/* 16:9 Canvas Stage centered and sized to fill maximum available height & width */}
+          <div className="flex-1 min-h-0 flex items-center justify-center">
+            <div
+              ref={viewportBoxRef}
+              onClick={() => setSelectedSourceId(null)}
+              className={
+                projectorMode
+                  ? 'fixed inset-0 z-50 bg-black flex items-center justify-center p-4 select-none'
+                  : 'relative max-h-full max-w-full aspect-video h-full bg-[#05070B] border border-slate-800 rounded-md overflow-hidden select-none'
+              }
+            >
+              {projectorMode && (
                 <button
                   type="button"
-                  onClick={() => setShowAddSceneInput((v) => !v)}
-                  className="inline-flex items-center gap-1 text-xs text-blue-400 hover:text-blue-300 font-medium"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Nueva</span>
-                </button>
-              </div>
-
-              {showAddSceneInput && (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (newSceneName.trim()) {
-                      onAddScene(newSceneName.trim());
-                      setNewSceneName('');
-                      setShowAddSceneInput(false);
-                    }
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setProjectorMode(false);
                   }}
-                  className="flex items-center gap-2 mb-3"
+                  className="absolute top-4 right-4 z-50 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-900/80 hover:bg-slate-800 text-slate-200 border border-slate-700 rounded-md"
                 >
-                  <input
-                    type="text"
-                    value={newSceneName}
-                    onChange={(e) => setNewSceneName(e.target.value)}
-                    placeholder="Nombre de escena..."
-                    className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-[#090D14] border border-slate-700 rounded text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
-                  />
-                  <button
-                    type="submit"
-                    className="px-2.5 py-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white rounded whitespace-nowrap"
-                  >
-                    Crear
-                  </button>
-                </form>
+                  <Minimize2 className="w-3.5 h-3.5" />
+                  <span>Salir de ventana limpia</span>
+                </button>
               )}
 
-              <div className="space-y-1 overflow-y-auto flex-1">
-                {scenes.map((scene) => {
-                  const active = scene.id === activeSceneId;
-                  return (
-                    <div
-                      key={scene.id}
-                      className={`group flex items-center justify-between px-3 py-2 rounded text-xs transition-colors ${
-                        active
-                          ? 'bg-blue-600/20 text-white border border-blue-500/40'
-                          : 'text-slate-300 hover:bg-slate-800/60 border border-transparent'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSelectScene(scene.id);
-                          setSelectedSourceId(null);
-                        }}
-                        className="flex-1 text-left font-medium truncate"
-                      >
-                        {scene.name}
-                      </button>
-                      {scenes.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => onDeleteScene(scene.id)}
-                          aria-label={`Eliminar escena ${scene.name}`}
-                          className="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-red-400 p-0.5 transition-opacity"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
+              <canvas
+                ref={canvasRef}
+                className={
+                  projectorMode
+                    ? 'max-w-full max-h-full aspect-video object-contain'
+                    : 'w-full h-full block object-contain'
+                }
+              />
 
-            {/* Dock 2: Fuentes */}
-            <section className="p-4 flex flex-col min-h-0">
-              <div className="flex items-center justify-between mb-3">
-                <h2 className="text-xs font-semibold tracking-wide text-slate-300">
-                  Fuentes de la escena
-                </h2>
-                <span className="text-xs text-slate-500 font-mono tabular-nums">
-                  {activeScene?.sources.length || 0} capas
-                </span>
-              </div>
+              {/* Safe margin guide overlay (not recorded) */}
+              {showSafeMargins && !projectorMode && (
+                <div className="pointer-events-none absolute inset-[5%] border border-dashed border-slate-400/35" />
+              )}
 
-              <div className="space-y-1 overflow-y-auto flex-1">
-                {activeScene?.sources.map((src, idx) => {
-                  const isSel = selectedSourceId === src.id;
-                  return (
-                    <div
-                      key={src.id}
-                      onClick={() => setSelectedSourceId(src.id)}
-                      className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-xs cursor-pointer transition-colors ${
-                        isSel
-                          ? 'bg-slate-800 text-white border border-slate-600'
-                          : 'text-slate-300 hover:bg-slate-800/50 border border-transparent'
-                      }`}
-                    >
-                      <span className="truncate flex-1 font-medium">
-                        {src.name}
-                      </span>
-
+              {/* Interactive selection & drag handles overlay (hidden in projector mode) */}
+              {!projectorMode && (
+                <div className="absolute inset-0">
+                  {[...(activeScene?.sources || [])].reverse().map((src) => {
+                    if (!src.visible) return null;
+                    const isSelected = selectedSourceId === src.id;
+                    return (
                       <div
-                        className="flex items-center gap-1 shrink-0"
-                        onClick={(e) => e.stopPropagation()}
+                        key={src.id}
+                        onPointerDown={(e) => handleOverlayPointerDown(e, src)}
+                        onPointerMove={(e) =>
+                          handleOverlayPointerMove(e, viewportBoxRef.current)
+                        }
+                        onPointerUp={handleOverlayPointerUp}
+                        style={{
+                          left: `${src.x * 100}%`,
+                          top: `${src.y * 100}%`,
+                          width: `${src.w * 100}%`,
+                          height: `${src.h * 100}%`,
+                        }}
+                        className={`absolute transition-shadow ${
+                          src.locked ? 'cursor-default' : 'cursor-move'
+                        } ${
+                          isSelected
+                            ? 'ring-2 ring-blue-500 bg-blue-500/5'
+                            : 'hover:ring-1 hover:ring-slate-400/50'
+                        }`}
                       >
-                        <button
-                          type="button"
-                          onClick={() => moveSourceOrder(idx, -1)}
-                          disabled={idx === 0}
-                          aria-label="Subir capa"
-                          className="p-1 text-slate-400 hover:text-white disabled:opacity-30"
-                        >
-                          <ArrowUp className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => moveSourceOrder(idx, 1)}
-                          disabled={idx === activeScene.sources.length - 1}
-                          aria-label="Bajar capa"
-                          className="p-1 text-slate-400 hover:text-white disabled:opacity-30"
-                        >
-                          <ArrowDown className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const updated = activeScene.sources.map((s) =>
-                              s.id === src.id ? { ...s, visible: !s.visible } : s
-                            );
-                            onUpdateSources(activeScene.id, updated);
-                          }}
-                          aria-label={src.visible ? 'Ocultar fuente' : 'Mostrar fuente'}
-                          className={`p-1 ${
-                            src.visible ? 'text-slate-300 hover:text-white' : 'text-slate-600 hover:text-slate-400'
-                          }`}
-                        >
-                          {src.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const updated = activeScene.sources.map((s) =>
-                              s.id === src.id ? { ...s, locked: !s.locked } : s
-                            );
-                            onUpdateSources(activeScene.id, updated);
-                          }}
-                          aria-label={src.locked ? 'Desbloquear posición' : 'Bloquear posición'}
-                          className={`p-1 ${
-                            src.locked ? 'text-amber-400' : 'text-slate-500 hover:text-slate-300'
-                          }`}
-                        >
-                          {src.locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-                        </button>
-                        {(src.kind === 'text' || src.kind === 'image') && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const updated = activeScene.sources.filter((s) => s.id !== src.id);
-                              onUpdateSources(activeScene.id, updated);
-                              if (selectedSourceId === src.id) setSelectedSourceId(null);
-                            }}
-                            aria-label="Eliminar fuente"
-                            className="p-1 text-slate-500 hover:text-red-400"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                        {isSelected && (
+                          <span className="absolute -top-6 left-0 px-1.5 py-0.5 text-[11px] font-medium bg-blue-600 text-white rounded-sm whitespace-nowrap pointer-events-none">
+                            {src.name}
+                          </span>
                         )}
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-
-            {/* Dock 3: Mezclador de Audio en tiempo real */}
-            <section className="p-4 flex flex-col min-h-0">
-              <div className="flex items-center justify-between mb-3">
-                <h2 className="text-xs font-semibold tracking-wide text-slate-300">
-                  Mezclador de audio
-                </h2>
-                <div className="flex items-center gap-2.5">
-                  {onOpenMiniDaw && (
-                    <button
-                      type="button"
-                      onClick={onOpenMiniDaw}
-                      className="text-[11px] font-medium text-blue-400 hover:text-blue-300 whitespace-nowrap"
-                    >
-                      FX / Mini DAW
-                    </button>
-                  )}
-                  <span className="text-xs text-slate-500 font-mono tabular-nums">
-                    {profile.sampleRateHz > 0
-                      ? `${(profile.sampleRateHz / 1000).toFixed(1)} kHz`
-                      : 'Auto'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={onRefreshAudioDevices}
-                    title="Actualizar lista de placas USB / ASIO"
-                    className="text-slate-400 hover:text-white transition-colors"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                  </button>
+                    );
+                  })}
                 </div>
-              </div>
-
-              <div className="space-y-4 overflow-y-auto pr-1">
-                {audioChannels.map((ch) => (
-                    <div key={ch.id} className="space-y-1.5">
-                      <AudioMeterBar
-                        channel={ch}
-                        isStudioVisible={isStudioVisible}
-                        pauseMeters={isRecording && minimalUiWhileRecording}
-                        readAudioDb={readAudioDb}
-                      />
-
-                      <div className="flex items-center gap-3 pt-0.5">
-                        <button
-                          type="button"
-                          onClick={() => onChangeChannel(ch.id, { muted: !ch.muted })}
-                          aria-label={ch.muted ? `Activar ${ch.label}` : `Silenciar ${ch.label}`}
-                          className={`p-1.5 rounded border transition-colors ${
-                            ch.muted
-                              ? 'bg-red-950/60 border-red-800/70 text-red-400'
-                              : 'bg-slate-800/70 border-slate-700 text-slate-300 hover:text-white'
-                          }`}
-                        >
-                          {ch.muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-                        </button>
-
-                        <input
-                          type="range"
-                          min={0}
-                          max={1.5}
-                          step={0.05}
-                          value={ch.volume}
-                          onChange={(e) =>
-                            onChangeChannel(ch.id, { volume: parseFloat(e.target.value) })
-                          }
-                          aria-label={`Volumen de ${ch.label}`}
-                          className="studio-slider flex-1"
-                        />
-
-                        <span className="font-mono tabular-nums text-xs text-slate-400 w-10 text-right">
-                          {Math.round(ch.volume * 100)}%
-                        </span>
-                      </div>
-
-                      {(ch.id === 'mic' || ch.id === 'daw') && (
-                        <div className="space-y-1.5 pt-0.5">
-                          <select
-                            value={ch.deviceId}
-                            onChange={(e) =>
-                              onChangeChannel(ch.id, { deviceId: e.target.value })
-                            }
-                            aria-label={`Dispositivo para ${ch.label}`}
-                            className="w-full px-2 py-1 text-[11px] bg-[#090D14] border border-slate-800 rounded text-slate-300 focus:outline-none focus:border-blue-500"
-                          >
-                            <option value="default">Dispositivo predeterminado de Windows</option>
-                            {audioDevices.map((dev) => (
-                              <option key={dev.deviceId} value={dev.deviceId}>
-                                {dev.label}
-                              </option>
-                            ))}
-                          </select>
-
-                          {ch.id === 'mic' && (
-                            <label className="inline-flex items-center gap-2 text-[11px] text-slate-400 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={ch.noiseSuppression}
-                                onChange={(e) =>
-                                  onChangeChannel('mic', { noiseSuppression: e.target.checked })
-                                }
-                                className="rounded border-slate-600 bg-slate-900 text-blue-600 focus:ring-blue-500"
-                              />
-                              <span>Supresión de ruido ambiental</span>
-                            </label>
-                          )}
-
-                          {ch.id === 'daw' && (
-                            <label className="inline-flex items-center gap-2 text-[11px] text-slate-400 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={ch.dawRawMode}
-                                onChange={(e) =>
-                                  onChangeChannel('daw', { dawRawMode: e.target.checked })
-                                }
-                                className="rounded border-slate-600 bg-slate-900 text-blue-600 focus:ring-blue-500"
-                              />
-                              <span>Modo DAW limpio (sin filtros de voz)</span>
-                            </label>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                ))}
-              </div>
-            </section>
+              )}
+            </div>
           </div>
         </div>
 
-        {/* Right Column: Inspector de capa & Controles rápidos */}
-        <aside className="bg-[#0E131D] p-5 flex flex-col gap-6 overflow-y-auto">
-          <div>
-            <h2 className="text-sm font-semibold text-slate-100 mb-1">
-              Inspector de capa
-            </h2>
-            <p className="text-xs text-slate-400 leading-relaxed">
-              Haz clic sobre cualquier capa en el lienzo o en la lista de fuentes para ajustar su encuadre.
-            </p>
-          </div>
-
-          {selectedSource ? (
-            <div className="space-y-5 border-t border-slate-800/80 pt-4">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-200 truncate">
-                  {selectedSource.name}
-                </span>
-                <span className="text-xs text-slate-500">
-                  {selectedSource.locked ? 'Bloqueada' : 'Editable'}
-                </span>
+        {/* Collapsible Contextual Properties Inspector (sits alongside Preview only, keeping bottom dock full width) */}
+        {inspectorOpen && (
+          <aside className="w-full lg:w-[300px] xl:w-[310px] shrink-0 bg-[#0E131D] border-t lg:border-t-0 lg:border-l border-slate-800/80 flex flex-col min-h-0">
+            <div className="px-4 py-2.5 border-b border-slate-800/80 flex items-center justify-between gap-2 shrink-0">
+              <div className="min-w-0">
+                <h2 className="text-xs font-semibold text-slate-100 truncate">
+                  {selectedSource ? 'Propiedades de fuente' : 'Propiedades de escena'}
+                </h2>
+                <p className="text-[11px] text-slate-400 truncate">
+                  {selectedSource ? selectedSource.name : activeScene?.name}
+                </p>
               </div>
+              <button
+                type="button"
+                onClick={() => setInspectorOpen(false)}
+                title="Contraer panel de propiedades"
+                aria-label="Contraer panel de propiedades"
+                className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 shrink-0"
+              >
+                <PanelRightClose className="w-4 h-4" />
+              </button>
+            </div>
 
-              {/* Quick position presets */}
-              <div>
-                <span className="block text-xs text-slate-400 mb-2">
-                  Encuadre rápido
-                </span>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => applyCornerPreset('br')}
-                    className="px-2.5 py-1.5 text-xs bg-slate-800/70 hover:bg-slate-800 border border-slate-700 rounded text-slate-200"
-                  >
-                    Inf. derecha
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyCornerPreset('bl')}
-                    className="px-2.5 py-1.5 text-xs bg-slate-800/70 hover:bg-slate-800 border border-slate-700 rounded text-slate-200"
-                  >
-                    Inf. izquierda
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyCornerPreset('tr')}
-                    className="px-2.5 py-1.5 text-xs bg-slate-800/70 hover:bg-slate-800 border border-slate-700 rounded text-slate-200"
-                  >
-                    Sup. derecha
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyCornerPreset('full')}
-                    className="px-2.5 py-1.5 text-xs bg-slate-800/70 hover:bg-slate-800 border border-slate-700 rounded text-slate-200"
-                  >
-                    Pantalla completa
-                  </button>
-                </div>
-              </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-4">
+              {selectedSource ? (
+                <>
+                  <div className="flex items-center justify-between text-xs">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {renderSourceIcon(selectedSource.kind)}
+                      <span className="font-medium text-slate-200 truncate">
+                        {selectedSource.name}
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-slate-400 shrink-0">
+                      {selectedSource.locked ? 'Bloqueada' : 'Editable'}
+                    </span>
+                  </div>
 
-              {/* Scale slider */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-400">Tamaño (ancho)</span>
-                  <span className="font-mono tabular-nums text-slate-200">
-                    {Math.round(selectedSource.w * 100)}%
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0.12}
-                  max={1}
-                  step={0.02}
-                  value={selectedSource.w}
-                  onChange={(e) => {
-                    const nw = parseFloat(e.target.value);
-                    const ratio = selectedSource.h / selectedSource.w;
-                    const nh = Math.min(1, nw * ratio);
-                    updateSelectedSource({
-                      w: Number(nw.toFixed(3)),
-                      h: Number(nh.toFixed(3)),
-                      x: Math.min(selectedSource.x, 1 - nw),
-                      y: Math.min(selectedSource.y, 1 - nh),
-                    });
-                  }}
-                  className="studio-slider w-full"
-                />
-              </div>
-
-              {/* Opacity slider */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-400">Opacidad</span>
-                  <span className="font-mono tabular-nums text-slate-200">
-                    {Math.round(selectedSource.opacity * 100)}%
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0.1}
-                  max={1}
-                  step={0.05}
-                  value={selectedSource.opacity}
-                  onChange={(e) =>
-                    updateSelectedSource({ opacity: parseFloat(e.target.value) })
-                  }
-                  className="studio-slider w-full"
-                />
-              </div>
-
-              {/* Border radius slider */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-400">Bordes redondeados</span>
-                  <span className="font-mono tabular-nums text-slate-200">
-                    {selectedSource.borderRadius} px
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={48}
-                  step={2}
-                  value={selectedSource.borderRadius}
-                  onChange={(e) =>
-                    updateSelectedSource({ borderRadius: parseInt(e.target.value, 10) })
-                  }
-                  className="studio-slider w-full"
-                />
-              </div>
-
-              {selectedSource.kind === 'camera' && (
-                <div className="space-y-3 border-t border-slate-800/80 pt-4">
+                  {/* Quick position presets */}
                   <div>
-                    <label className="block text-xs text-slate-400 mb-1.5">
-                      Dispositivo de cámara / capturadora USB
-                    </label>
+                    <span className="block text-xs text-slate-400 mb-2">
+                      Encuadre rápido
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => applyCornerPreset('br')}
+                        className="px-2 py-1.5 text-xs bg-slate-800/70 hover:bg-slate-800 border border-slate-700 rounded text-slate-200"
+                      >
+                        Inf. derecha
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyCornerPreset('bl')}
+                        className="px-2 py-1.5 text-xs bg-slate-800/70 hover:bg-slate-800 border border-slate-700 rounded text-slate-200"
+                      >
+                        Inf. izquierda
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyCornerPreset('tr')}
+                        className="px-2 py-1.5 text-xs bg-slate-800/70 hover:bg-slate-800 border border-slate-700 rounded text-slate-200"
+                      >
+                        Sup. derecha
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyCornerPreset('full')}
+                        className="px-2 py-1.5 text-xs bg-slate-800/70 hover:bg-slate-800 border border-slate-700 rounded text-slate-200"
+                      >
+                        Pantalla completa
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Scale slider */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-400">Tamaño (ancho)</span>
+                      <span className="font-mono tabular-nums text-slate-200">
+                        {Math.round(selectedSource.w * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.12}
+                      max={1}
+                      step={0.02}
+                      value={selectedSource.w}
+                      onChange={(e) => {
+                        const nw = parseFloat(e.target.value);
+                        const ratio = selectedSource.h / selectedSource.w;
+                        const nh = Math.min(1, nw * ratio);
+                        updateSelectedSource({
+                          w: Number(nw.toFixed(3)),
+                          h: Number(nh.toFixed(3)),
+                          x: Math.min(selectedSource.x, 1 - nw),
+                          y: Math.min(selectedSource.y, 1 - nh),
+                        });
+                      }}
+                      className="studio-slider w-full"
+                    />
+                  </div>
+
+                  {/* Opacity slider */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-400">Opacidad</span>
+                      <span className="font-mono tabular-nums text-slate-200">
+                        {Math.round(selectedSource.opacity * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={1}
+                      step={0.05}
+                      value={selectedSource.opacity}
+                      onChange={(e) =>
+                        updateSelectedSource({ opacity: parseFloat(e.target.value) })
+                      }
+                      className="studio-slider w-full"
+                    />
+                  </div>
+
+                  {/* Border radius slider */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-400">Bordes redondeados</span>
+                      <span className="font-mono tabular-nums text-slate-200">
+                        {selectedSource.borderRadius} px
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={48}
+                      step={2}
+                      value={selectedSource.borderRadius}
+                      onChange={(e) =>
+                        updateSelectedSource({ borderRadius: parseInt(e.target.value, 10) })
+                      }
+                      className="studio-slider w-full"
+                    />
+                  </div>
+
+                  {selectedSource.kind === 'camera' && (
+                    <div className="space-y-3 border-t border-slate-800/80 pt-3">
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1.5">
+                          Dispositivo de cámara / capturadora USB
+                        </label>
+                        <select
+                          value={selectedCameraDeviceId}
+                          onChange={(e) => onSelectCameraDevice(e.target.value)}
+                          className="w-full px-2.5 py-1.5 text-xs bg-[#090D14] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-blue-500"
+                        >
+                          <option value="default">Cámara predeterminada (PC / USB)</option>
+                          {videoDevices.map((vd) => (
+                            <option key={vd.deviceId} value={vd.deviceId}>
+                              {vd.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(selectedSource.mirrored)}
+                          onChange={(e) =>
+                            updateSelectedSource({ mirrored: e.target.checked })
+                          }
+                          className="rounded border-slate-600 bg-slate-900 text-blue-600"
+                        />
+                        <span>Voltear cámara horizontalmente (espejo)</span>
+                      </label>
+                    </div>
+                  )}
+
+                  {(selectedSource.kind === 'camera' ||
+                    selectedSource.kind === 'screen' ||
+                    selectedSource.kind === 'image') && (() => {
+                    const eff: VideoEffectsConfig = {
+                      ...DEFAULT_VIDEO_EFFECTS,
+                      ...(selectedSource.effects || {}),
+                    };
+                    const updateEffects = (patch: Partial<VideoEffectsConfig>) => {
+                      updateSelectedSource({
+                        effects: { ...eff, ...patch },
+                      });
+                    };
+
+                    return (
+                      <div className="space-y-3 border-t border-slate-800/80 pt-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold text-slate-200">
+                            Efectos de video en vivo
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => updateSelectedSource({ effects: { ...DEFAULT_VIDEO_EFFECTS } })}
+                            className="text-[11px] text-blue-400 hover:text-blue-300"
+                          >
+                            Restablecer
+                          </button>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            Perfil de imagen rápido
+                          </label>
+                          <select
+                            value={eff.preset}
+                            onChange={(e) => {
+                              const key = e.target.value as VideoEffectPreset;
+                              const presetCfg = VIDEO_EFFECT_PRESETS[key]?.config || {};
+                              updateEffects(presetCfg);
+                            }}
+                            className="w-full px-2.5 py-1.5 text-xs bg-[#090D14] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-blue-500"
+                          >
+                            {(Object.keys(VIDEO_EFFECT_PRESETS) as VideoEffectPreset[]).map((k) => (
+                              <option key={k} value={k}>
+                                {VIDEO_EFFECT_PRESETS[k].label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-slate-400">Brillo</span>
+                            <span className="font-mono tabular-nums text-slate-200">{eff.brightness}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={60}
+                            max={150}
+                            step={2}
+                            value={eff.brightness}
+                            onChange={(e) => updateEffects({ preset: 'none', brightness: parseInt(e.target.value, 10) })}
+                            className="studio-slider w-full"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-slate-400">Contraste</span>
+                            <span className="font-mono tabular-nums text-slate-200">{eff.contrast}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={60}
+                            max={160}
+                            step={2}
+                            value={eff.contrast}
+                            onChange={(e) => updateEffects({ preset: 'none', contrast: parseInt(e.target.value, 10) })}
+                            className="studio-slider w-full"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-slate-400">Saturación de color</span>
+                            <span className="font-mono tabular-nums text-slate-200">{eff.saturation}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={180}
+                            step={2}
+                            value={eff.saturation}
+                            onChange={(e) => updateEffects({ preset: 'none', saturation: parseInt(e.target.value, 10) })}
+                            className="studio-slider w-full"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-slate-400">Recorte bordes (EasyCap / analógico)</span>
+                            <span className="font-mono tabular-nums text-slate-200">{eff.cropOverscan}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={14}
+                            step={1}
+                            value={eff.cropOverscan}
+                            onChange={(e) => updateEffects({ cropOverscan: parseInt(e.target.value, 10) })}
+                            className="studio-slider w-full"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-slate-400">Suavizado / Desenfoque</span>
+                            <span className="font-mono tabular-nums text-slate-200">{eff.blur} px</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={8}
+                            step={1}
+                            value={eff.blur}
+                            onChange={(e) => updateEffects({ blur: parseInt(e.target.value, 10) })}
+                            className="studio-slider w-full"
+                          />
+                        </div>
+
+                        {selectedSource.kind === 'camera' && (
+                          <div className="space-y-2.5 pt-1 border-t border-slate-800/70">
+                            <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={eff.chromaKeyEnabled}
+                                onChange={(e) => updateEffects({ chromaKeyEnabled: e.target.checked })}
+                                className="rounded border-slate-600 bg-slate-900 text-blue-600"
+                              />
+                              <span>Chroma Key (quitar fondo verde/azul)</span>
+                            </label>
+
+                            {eff.chromaKeyEnabled && (
+                              <div className="space-y-2 pl-5">
+                                <div className="flex items-center gap-2 text-[11px]">
+                                  <button
+                                    type="button"
+                                    onClick={() => updateEffects({ chromaKeyColor: '#00b140' })}
+                                    className={`px-2 py-1 rounded border ${
+                                      eff.chromaKeyColor === '#00b140'
+                                        ? 'bg-emerald-950/60 border-emerald-500 text-emerald-200'
+                                        : 'bg-slate-900 border-slate-700 text-slate-400'
+                                    }`}
+                                  >
+                                    Fondo verde
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => updateEffects({ chromaKeyColor: '#0047bb' })}
+                                    className={`px-2 py-1 rounded border ${
+                                      eff.chromaKeyColor === '#0047bb'
+                                        ? 'bg-blue-950/60 border-blue-500 text-blue-200'
+                                        : 'bg-slate-900 border-slate-700 text-slate-400'
+                                    }`}
+                                  >
+                                    Fondo azul
+                                  </button>
+                                </div>
+                                <div className="space-y-1">
+                                  <div className="flex justify-between text-[11px]">
+                                    <span className="text-slate-400">Similitud de recorte</span>
+                                    <span className="font-mono tabular-nums text-slate-200">{eff.chromaSimilarity}</span>
+                                  </div>
+                                  <input
+                                    type="range"
+                                    min={15}
+                                    max={85}
+                                    step={1}
+                                    value={eff.chromaSimilarity}
+                                    onChange={(e) =>
+                                      updateEffects({ chromaSimilarity: parseInt(e.target.value, 10) })
+                                    }
+                                    className="studio-slider w-full"
+                                  />
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {selectedSource.kind === 'text' && (
+                    <div className="space-y-3 pt-1">
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">
+                          Texto principal
+                        </label>
+                        <input
+                          type="text"
+                          value={selectedSource.textContent || ''}
+                          onChange={(e) =>
+                            updateSelectedSource({ textContent: e.target.value })
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs bg-[#090D14] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-blue-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">
+                          Subtítulo
+                        </label>
+                        <input
+                          type="text"
+                          value={selectedSource.textSubtitle || ''}
+                          onChange={(e) =>
+                            updateSelectedSource({ textSubtitle: e.target.value })
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs bg-[#090D14] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-blue-500"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="space-y-4">
+                  <div className="text-xs text-slate-400 space-y-1.5 leading-relaxed">
+                    <p>
+                      Selecciona una fuente en la lista o sobre el lienzo para ajustar su encuadre, opacidad, recorte o efectos.
+                    </p>
+                    <p className="font-mono tabular-nums text-[11px] text-slate-300">
+                      {activeScene?.sources.length || 0} fuentes · {visibleSourcesCount} visibles
+                    </p>
+                  </div>
+
+                  <div className="border-t border-slate-800/80 pt-3 text-xs text-slate-400 space-y-2">
+                    <p className="text-slate-200 font-medium">Cámara / Capturadora activa</p>
                     <select
                       value={selectedCameraDeviceId}
                       onChange={(e) => onSelectCameraDevice(e.target.value)}
@@ -1447,395 +1500,587 @@ export function StudioWorkspace({
                     </select>
                   </div>
 
-                  <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(selectedSource.mirrored)}
-                      onChange={(e) =>
-                        updateSelectedSource({ mirrored: e.target.checked })
-                      }
-                      className="rounded border-slate-600 bg-slate-900 text-blue-600"
-                    />
-                    <span>Voltear cámara horizontalmente (espejo)</span>
-                  </label>
-                </div>
-              )}
-
-              {(selectedSource.kind === 'camera' ||
-                selectedSource.kind === 'screen' ||
-                selectedSource.kind === 'image') && (() => {
-                const eff: VideoEffectsConfig = {
-                  ...DEFAULT_VIDEO_EFFECTS,
-                  ...(selectedSource.effects || {}),
-                };
-                const updateEffects = (patch: Partial<VideoEffectsConfig>) => {
-                  updateSelectedSource({
-                    effects: { ...eff, ...patch },
-                  });
-                };
-
-                return (
-                  <div className="space-y-3.5 border-t border-slate-800/80 pt-4">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold text-slate-200">
-                        Efectos de video en vivo
+                  <div className="border-t border-slate-800/80 pt-3 text-xs text-slate-400 space-y-1.5">
+                    <p className="text-slate-200 font-medium mb-1">Perfil adaptado a tu PC</p>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">Salida de video</span>
+                      <span className="font-mono tabular-nums text-slate-200">
+                        {profile.outputWidth}×{profile.outputHeight} · {profile.fps} fps
                       </span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-500">Codificador</span>
+                      <span className="text-slate-200 truncate">{profile.encoderLabel}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">Tasa de bits</span>
+                      <span className="font-mono tabular-nums text-slate-200">
+                        {profile.videoBitrateKbps} kbps
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">Audio</span>
+                      <span className="font-mono tabular-nums text-slate-200">
+                        {profile.sampleRateHz > 0
+                          ? `${(profile.sampleRateHz / 1000).toFixed(1)} kHz`
+                          : 'Auto (nativa)'}{' '}
+                        · {profile.audioBitrateKbps} kbps
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={onOpenWizard}
+                      className="w-full py-1.5 px-3 text-xs font-medium bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 rounded-md transition-colors"
+                    >
+                      Reanalizar mi PC Windows 10
+                    </button>
+                    {onOpenDiagnostics && (
                       <button
                         type="button"
-                        onClick={() => updateSelectedSource({ effects: { ...DEFAULT_VIDEO_EFFECTS } })}
-                        className="text-[11px] text-blue-400 hover:text-blue-300"
+                        onClick={onOpenDiagnostics}
+                        className="w-full py-1.5 px-3 text-xs font-medium bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-md transition-colors"
                       >
-                        Restablecer
+                        Abrir Diagnóstico técnico
                       </button>
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">
-                        Perfil de imagen rápido
-                      </label>
-                      <select
-                        value={eff.preset}
-                        onChange={(e) => {
-                          const key = e.target.value as VideoEffectPreset;
-                          const presetCfg = VIDEO_EFFECT_PRESETS[key]?.config || {};
-                          updateEffects(presetCfg);
-                        }}
-                        className="w-full px-2.5 py-1.5 text-xs bg-[#090D14] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-blue-500"
-                      >
-                        {(Object.keys(VIDEO_EFFECT_PRESETS) as VideoEffectPreset[]).map((k) => (
-                          <option key={k} value={k}>
-                            {VIDEO_EFFECT_PRESETS[k].label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="flex justify-between text-[11px]">
-                        <span className="text-slate-400">Brillo</span>
-                        <span className="font-mono tabular-nums text-slate-200">{eff.brightness}%</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={60}
-                        max={150}
-                        step={2}
-                        value={eff.brightness}
-                        onChange={(e) => updateEffects({ preset: 'none', brightness: parseInt(e.target.value, 10) })}
-                        className="studio-slider w-full"
-                      />
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="flex justify-between text-[11px]">
-                        <span className="text-slate-400">Contraste</span>
-                        <span className="font-mono tabular-nums text-slate-200">{eff.contrast}%</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={60}
-                        max={160}
-                        step={2}
-                        value={eff.contrast}
-                        onChange={(e) => updateEffects({ preset: 'none', contrast: parseInt(e.target.value, 10) })}
-                        className="studio-slider w-full"
-                      />
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="flex justify-between text-[11px]">
-                        <span className="text-slate-400">Saturación de color</span>
-                        <span className="font-mono tabular-nums text-slate-200">{eff.saturation}%</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={180}
-                        step={2}
-                        value={eff.saturation}
-                        onChange={(e) => updateEffects({ preset: 'none', saturation: parseInt(e.target.value, 10) })}
-                        className="studio-slider w-full"
-                      />
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="flex justify-between text-[11px]">
-                        <span className="text-slate-400">Recorte bordes (EasyCap / analógico)</span>
-                        <span className="font-mono tabular-nums text-slate-200">{eff.cropOverscan}%</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={14}
-                        step={1}
-                        value={eff.cropOverscan}
-                        onChange={(e) => updateEffects({ cropOverscan: parseInt(e.target.value, 10) })}
-                        className="studio-slider w-full"
-                      />
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="flex justify-between text-[11px]">
-                        <span className="text-slate-400">Suavizado / Desenfoque</span>
-                        <span className="font-mono tabular-nums text-slate-200">{eff.blur} px</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={8}
-                        step={1}
-                        value={eff.blur}
-                        onChange={(e) => updateEffects({ blur: parseInt(e.target.value, 10) })}
-                        className="studio-slider w-full"
-                      />
-                    </div>
-
-                    {selectedSource.kind === 'camera' && (
-                      <div className="space-y-2.5 pt-1 border-t border-slate-800/70">
-                        <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={eff.chromaKeyEnabled}
-                            onChange={(e) => updateEffects({ chromaKeyEnabled: e.target.checked })}
-                            className="rounded border-slate-600 bg-slate-900 text-blue-600"
-                          />
-                          <span>Chroma Key (quitar fondo verde/azul)</span>
-                        </label>
-
-                        {eff.chromaKeyEnabled && (
-                          <div className="space-y-2 pl-5">
-                            <div className="flex items-center gap-2 text-[11px]">
-                              <button
-                                type="button"
-                                onClick={() => updateEffects({ chromaKeyColor: '#00b140' })}
-                                className={`px-2 py-1 rounded border ${
-                                  eff.chromaKeyColor === '#00b140'
-                                    ? 'bg-emerald-950/60 border-emerald-500 text-emerald-200'
-                                    : 'bg-slate-900 border-slate-700 text-slate-400'
-                                }`}
-                              >
-                                Fondo verde
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => updateEffects({ chromaKeyColor: '#0047bb' })}
-                                className={`px-2 py-1 rounded border ${
-                                  eff.chromaKeyColor === '#0047bb'
-                                    ? 'bg-blue-950/60 border-blue-500 text-blue-200'
-                                    : 'bg-slate-900 border-slate-700 text-slate-400'
-                                }`}
-                              >
-                                Fondo azul
-                              </button>
-                            </div>
-                            <div className="space-y-1">
-                              <div className="flex justify-between text-[11px]">
-                                <span className="text-slate-400">Similitud de recorte</span>
-                                <span className="font-mono tabular-nums text-slate-200">{eff.chromaSimilarity}</span>
-                              </div>
-                              <input
-                                type="range"
-                                min={15}
-                                max={85}
-                                step={1}
-                                value={eff.chromaSimilarity}
-                                onChange={(e) =>
-                                  updateEffects({ chromaSimilarity: parseInt(e.target.value, 10) })
-                                }
-                                className="studio-slider w-full"
-                              />
-                            </div>
-                          </div>
-                        )}
-                      </div>
                     )}
-                  </div>
-                );
-              })()}
-
-              {selectedSource.kind === 'text' && (
-                <div className="space-y-3 pt-1">
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">
-                      Texto principal
-                    </label>
-                    <input
-                      type="text"
-                      value={selectedSource.textContent || ''}
-                      onChange={(e) =>
-                        updateSelectedSource({ textContent: e.target.value })
-                      }
-                      className="w-full px-2.5 py-1.5 text-xs bg-[#090D14] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-blue-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">
-                      Subtítulo
-                    </label>
-                    <input
-                      type="text"
-                      value={selectedSource.textSubtitle || ''}
-                      onChange={(e) =>
-                        updateSelectedSource({ textSubtitle: e.target.value })
-                      }
-                      className="w-full px-2.5 py-1.5 text-xs bg-[#090D14] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-blue-500"
-                    />
                   </div>
                 </div>
               )}
             </div>
-          ) : (
-            <div className="border-t border-slate-800/80 pt-4 space-y-4">
-              <div className="text-xs text-slate-400 space-y-2 leading-relaxed">
-                <p className="text-slate-200 font-medium">Cámara / Capturadora activa</p>
-                <select
-                  value={selectedCameraDeviceId}
-                  onChange={(e) => onSelectCameraDevice(e.target.value)}
-                  className="w-full px-2.5 py-1.5 text-xs bg-[#090D14] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-blue-500"
-                >
-                  <option value="default">Cámara predeterminada (PC / USB)</option>
-                  {videoDevices.map((vd) => (
-                    <option key={vd.deviceId} value={vd.deviceId}>
-                      {vd.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
+          </aside>
+        )}
+      </div>
 
-              <div className="text-xs text-slate-400 space-y-2 leading-relaxed border-t border-slate-800/80 pt-3">
-                <p className="text-slate-200 font-medium">Perfil adaptado a tu PC</p>
-                <div className="space-y-1.5 pt-1">
-                  <div className="flex justify-between">
-                    <span className="text-slate-500">Salida de video</span>
-                    <span className="font-mono tabular-nums text-slate-200">
-                      {profile.outputWidth}×{profile.outputHeight} · {profile.fps} fps
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-500">Codificador</span>
-                    <span className="text-slate-200">{profile.encoderLabel}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-500">Tasa de bits</span>
-                    <span className="font-mono tabular-nums text-slate-200">
-                      {profile.videoBitrateKbps} kbps
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-500">Audio</span>
-                    <span className="font-mono tabular-nums text-slate-200">
-                      {profile.sampleRateHz > 0
-                        ? `${(profile.sampleRateHz / 1000).toFixed(1)} kHz`
-                        : 'Auto (nativa)'}{' '}
-                      · {profile.audioBitrateKbps} kbps
-                    </span>
-                  </div>
-                </div>
-              </div>
+      {/* OBS-style Full-Width Bottom Dock: Escenas | Fuentes de la escena | Mezclador de audio | Controles */}
+      <div className="shrink-0 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-[minmax(190px,0.9fr)_minmax(230px,1.15fr)_minmax(340px,1.85fr)_minmax(220px,1.05fr)] divide-y md:divide-y-0 md:divide-x divide-slate-800/80 bg-[#0E131D] xl:h-[264px] 2xl:h-[292px]">
+        {/* Dock 1: Escenas */}
+        <section className="p-3 flex flex-col min-h-0 overflow-hidden">
+          <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-800/70 shrink-0">
+            <h2 className="text-xs font-semibold tracking-wide text-slate-200">
+              Escenas
+            </h2>
+            <button
+              type="button"
+              onClick={() => setShowAddSceneInput((v) => !v)}
+              className="inline-flex items-center gap-1 text-xs text-blue-400 hover:text-blue-300 font-medium whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Nueva</span>
+            </button>
+          </div>
 
+          {showAddSceneInput && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (newSceneName.trim()) {
+                  onAddScene(newSceneName.trim());
+                  setNewSceneName('');
+                  setShowAddSceneInput(false);
+                }
+              }}
+              className="flex items-center gap-1.5 mb-2 shrink-0"
+            >
+              <input
+                type="text"
+                value={newSceneName}
+                onChange={(e) => setNewSceneName(e.target.value)}
+                placeholder="Nombre de escena..."
+                className="flex-1 min-w-0 px-2 py-1 text-xs bg-[#090D14] border border-slate-700 rounded text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
+              />
               <button
-                type="button"
-                onClick={onOpenWizard}
-                className="w-full py-2 px-3 text-xs font-medium bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 rounded-md transition-colors"
+                type="submit"
+                className="px-2 py-1 text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white rounded whitespace-nowrap"
               >
-                Reanalizar mi PC Windows 10
+                Crear
               </button>
-            </div>
+            </form>
           )}
 
-          {/* Compact Stage 3 Recording Engine status block */}
-          {recordingSnapshot && (
-            <div className="mt-auto border-t border-slate-800/80 pt-4 space-y-2.5 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-slate-200">Motor de grabación</span>
-                <span
-                  className={`font-mono text-[11px] ${
-                    recordingSnapshot.isRamFallback ? 'text-amber-300' : 'text-emerald-300'
+          <div className="space-y-1 overflow-y-auto flex-1 pr-0.5">
+            {scenes.map((scene) => {
+              const active = scene.id === activeSceneId;
+              return (
+                <div
+                  key={scene.id}
+                  className={`group flex items-center justify-between gap-1 px-2.5 py-1.5 rounded text-xs transition-colors border ${
+                    active
+                      ? 'bg-blue-600/20 text-white border-blue-500/45 font-medium'
+                      : 'text-slate-300 hover:bg-slate-800/60 border-transparent'
                   }`}
                 >
-                  {recordingSnapshot.backend === 'tauri_disk'
-                    ? 'Disco directo'
-                    : recordingSnapshot.backend === 'web_fs_access'
-                      ? 'Disco progresivo'
-                      : 'RAM (respaldo)'}
-                </span>
-              </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectScene(scene.id);
+                      setSelectedSourceId(null);
+                    }}
+                    className="flex-1 text-left truncate"
+                  >
+                    {scene.name}
+                  </button>
+                  {scenes.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => onDeleteScene(scene.id)}
+                      aria-label={`Eliminar escena ${scene.name}`}
+                      title={`Eliminar ${scene.name}`}
+                      className={`p-0.5 transition-colors shrink-0 ${
+                        active
+                          ? 'text-slate-300 hover:text-red-400'
+                          : 'text-slate-500 opacity-60 group-hover:opacity-100 hover:text-red-400'
+                      }`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
 
-              <div className="space-y-1 text-[11px]">
-                <div className="flex justify-between text-slate-400">
-                  <span>Captura / Codif. / Grab.</span>
-                  <span className="font-mono text-slate-200">
-                    {STAGE_LABEL[recordingSnapshot.captureState]} ·{' '}
-                    {STAGE_LABEL[recordingSnapshot.encodingState]} ·{' '}
-                    {STAGE_LABEL[recordingSnapshot.recordingState]}
+        {/* Dock 2: Fuentes de la escena */}
+        <section className="p-3 flex flex-col min-h-0 overflow-hidden">
+          <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-800/70 shrink-0">
+            <h2 className="text-xs font-semibold tracking-wide text-slate-200 truncate">
+              Fuentes de la escena
+            </h2>
+            <span className="text-[11px] text-slate-500 font-mono tabular-nums shrink-0">
+              {activeScene?.sources.length || 0} capas
+            </span>
+          </div>
+
+          <div className="space-y-1 overflow-y-auto flex-1 pr-0.5">
+            {activeScene?.sources.map((src, idx) => {
+              const isSel = selectedSourceId === src.id;
+              return (
+                <div
+                  key={src.id}
+                  onClick={() => setSelectedSourceId(src.id)}
+                  className={`flex items-center justify-between gap-1.5 px-2 py-1.5 rounded text-xs cursor-pointer transition-colors border ${
+                    isSel
+                      ? 'bg-blue-600/15 text-white border-blue-500/40'
+                      : 'text-slate-300 hover:bg-slate-800/50 border-transparent'
+                  }`}
+                >
+                  <div className={`flex items-center gap-1.5 min-w-0 flex-1 ${!src.visible ? 'opacity-50' : ''}`}>
+                    {renderSourceIcon(src.kind)}
+                    <span className="truncate font-medium">
+                      {src.name}
+                    </span>
+                  </div>
+
+                  <div
+                    className="flex items-center gap-0.5 shrink-0"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => moveSourceOrder(idx, -1)}
+                      disabled={idx === 0}
+                      aria-label="Subir capa"
+                      title="Subir capa"
+                      className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-700/60 disabled:opacity-25"
+                    >
+                      <ArrowUp className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => moveSourceOrder(idx, 1)}
+                      disabled={idx === activeScene.sources.length - 1}
+                      aria-label="Bajar capa"
+                      title="Bajar capa"
+                      className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-700/60 disabled:opacity-25"
+                    >
+                      <ArrowDown className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const updated = activeScene.sources.map((s) =>
+                          s.id === src.id ? { ...s, visible: !s.visible } : s
+                        );
+                        onUpdateSources(activeScene.id, updated);
+                      }}
+                      aria-label={src.visible ? 'Ocultar fuente' : 'Mostrar fuente'}
+                      title={src.visible ? 'Ocultar fuente' : 'Mostrar fuente'}
+                      className={`p-1 rounded hover:bg-slate-700/60 ${
+                        src.visible ? 'text-slate-200 hover:text-white' : 'text-slate-500 hover:text-slate-300'
+                      }`}
+                    >
+                      {src.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const updated = activeScene.sources.map((s) =>
+                          s.id === src.id ? { ...s, locked: !s.locked } : s
+                        );
+                        onUpdateSources(activeScene.id, updated);
+                      }}
+                      aria-label={src.locked ? 'Desbloquear posición' : 'Bloquear posición'}
+                      title={src.locked ? 'Desbloquear posición' : 'Bloquear posición'}
+                      className={`p-1 rounded hover:bg-slate-700/60 ${
+                        src.locked ? 'text-amber-400' : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {src.locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedSourceId(src.id);
+                        setInspectorOpen(true);
+                      }}
+                      aria-label={`Propiedades de ${src.name}`}
+                      title={`Propiedades de ${src.name}`}
+                      className="p-1 rounded text-slate-400 hover:text-blue-300 hover:bg-slate-700/60"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                    </button>
+                    {(src.kind === 'text' || src.kind === 'image') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const updated = activeScene.sources.filter((s) => s.id !== src.id);
+                          onUpdateSources(activeScene.id, updated);
+                          if (selectedSourceId === src.id) setSelectedSourceId(null);
+                        }}
+                        aria-label="Eliminar fuente"
+                        title="Eliminar fuente"
+                        className="p-1 rounded text-slate-500 hover:text-red-400 hover:bg-slate-700/60"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Dock 3: Mezclador de Audio en tiempo real (prominent VU meters) */}
+        <section className="p-3 flex flex-col min-h-0 overflow-hidden">
+          <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-800/70 shrink-0">
+            <h2 className="text-xs font-semibold tracking-wide text-slate-200">
+              Mezclador de audio
+            </h2>
+            <div className="flex items-center gap-2.5 shrink-0">
+              {onOpenMiniDaw && (
+                <button
+                  type="button"
+                  onClick={onOpenMiniDaw}
+                  className="text-[11px] font-medium text-blue-400 hover:text-blue-300 whitespace-nowrap"
+                >
+                  FX / Mini DAW
+                </button>
+              )}
+              <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+                {profile.sampleRateHz > 0
+                  ? `${(profile.sampleRateHz / 1000).toFixed(1)} kHz`
+                  : 'Auto'}
+              </span>
+              <button
+                type="button"
+                onClick={onRefreshAudioDevices}
+                title="Actualizar lista de placas USB / ASIO"
+                aria-label="Actualizar dispositivos de audio"
+                className="text-slate-400 hover:text-white transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="divide-y divide-slate-800/60 overflow-y-auto flex-1 pr-1">
+            {audioChannels.map((ch) => (
+              <div key={ch.id} className="py-2 first:pt-0 last:pb-0 space-y-1.5">
+                <AudioMeterBar
+                  channel={ch}
+                  isStudioVisible={isStudioVisible}
+                  pauseMeters={isRecording && minimalUiWhileRecording}
+                  readAudioDb={readAudioDb}
+                />
+
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => onChangeChannel(ch.id, { muted: !ch.muted })}
+                    aria-label={ch.muted ? `Activar ${ch.label}` : `Silenciar ${ch.label}`}
+                    className={`p-1 rounded border transition-colors shrink-0 ${
+                      ch.muted
+                        ? 'bg-red-950/60 border-red-800/70 text-red-400'
+                        : 'bg-slate-800/70 border-slate-700 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {ch.muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                  </button>
+
+                  <input
+                    type="range"
+                    min={0}
+                    max={1.5}
+                    step={0.05}
+                    value={ch.volume}
+                    onChange={(e) =>
+                      onChangeChannel(ch.id, { volume: parseFloat(e.target.value) })
+                    }
+                    aria-label={`Volumen de ${ch.label}`}
+                    className="studio-slider flex-1 min-w-0"
+                  />
+
+                  <span className="font-mono tabular-nums text-[11px] text-slate-300 w-9 text-right shrink-0">
+                    {Math.round(ch.volume * 100)}%
                   </span>
                 </div>
-                <div className="flex justify-between text-slate-400">
-                  <span>Codificador activo</span>
-                  <span className="text-slate-200 truncate max-w-[160px]" title={qsvStatus || recordingSnapshot.encoderLabel}>
-                    {recordingSnapshot.encoderLabel}
+
+                {(ch.id === 'mic' || ch.id === 'daw') && (
+                  <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                    <select
+                      value={ch.deviceId}
+                      onChange={(e) =>
+                        onChangeChannel(ch.id, { deviceId: e.target.value })
+                      }
+                      aria-label={`Dispositivo para ${ch.label}`}
+                      className="flex-1 min-w-0 px-2 py-0.5 text-[11px] bg-[#090D14] border border-slate-800 rounded text-slate-300 focus:outline-none focus:border-blue-500"
+                    >
+                      <option value="default">Dispositivo predeterminado de Windows</option>
+                      {audioDevices.map((dev) => (
+                        <option key={dev.deviceId} value={dev.deviceId}>
+                          {dev.label}
+                        </option>
+                      ))}
+                    </select>
+
+                    {ch.id === 'mic' && (
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer whitespace-nowrap shrink-0">
+                        <input
+                          type="checkbox"
+                          checked={ch.noiseSuppression}
+                          onChange={(e) =>
+                            onChangeChannel('mic', { noiseSuppression: e.target.checked })
+                          }
+                          className="rounded border-slate-600 bg-slate-900 text-blue-600 focus:ring-blue-500"
+                        />
+                        <span>Supresión ruido</span>
+                      </label>
+                    )}
+
+                    {ch.id === 'daw' && (
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer whitespace-nowrap shrink-0">
+                        <input
+                          type="checkbox"
+                          checked={ch.dawRawMode}
+                          onChange={(e) =>
+                            onChangeChannel('daw', { dawRawMode: e.target.checked })
+                          }
+                          className="rounded border-slate-600 bg-slate-900 text-blue-600 focus:ring-blue-500"
+                        />
+                        <span>Modo DAW limpio</span>
+                      </label>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* Dock 4: Controles (OBS-style recording, streaming, quick links & compact engine summary) */}
+        <section className="p-3 flex flex-col min-h-0 overflow-hidden">
+          <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-800/70 shrink-0">
+            <h2 className="text-xs font-semibold tracking-wide text-slate-200">
+              Controles
+            </h2>
+            {isRecording && (
+              <span className="font-mono tabular-nums text-[11px] text-red-400">
+                {formatDuration(recordingSeconds)}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-col gap-1.5 flex-1 min-h-0 overflow-y-auto pr-0.5">
+            {onToggleRecording && (
+              <button
+                type="button"
+                onClick={onToggleRecording}
+                className={`w-full inline-flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  isRecording
+                    ? 'bg-red-600 hover:bg-red-500 text-white'
+                    : 'bg-blue-600 hover:bg-blue-500 text-white'
+                }`}
+              >
+                {isRecording ? (
+                  <>
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                    <span>Detener grabación</span>
+                  </>
+                ) : (
+                  <>
+                    <Circle className="w-3.5 h-3.5 fill-current" />
+                    <span>Iniciar grabación</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            {isRecording && (
+              <button
+                type="button"
+                onClick={onTogglePause}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 transition-colors whitespace-nowrap shrink-0"
+              >
+                {isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                <span>{isPaused ? 'Reanudar grabación' : 'Pausar grabación'}</span>
+              </button>
+            )}
+
+            {onOpenStreaming && (
+              <button
+                type="button"
+                onClick={onOpenStreaming}
+                className="w-full inline-flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 bg-slate-800/70 border-slate-700 text-slate-200 hover:bg-slate-800"
+              >
+                <span className="inline-flex items-center gap-1.5 truncate">
+                  <Radio className="w-3.5 h-3.5 shrink-0" />
+                  <span>Transmisión</span>
+                </span>
+                <span className="text-[11px] font-mono text-slate-400 shrink-0">
+                  {isDesktop ? 'Abrir' : 'Solo app'}
+                </span>
+              </button>
+            )}
+
+            <div className="grid grid-cols-2 gap-1.5 shrink-0">
+              {onOpenRecordings && (
+                <button
+                  type="button"
+                  onClick={onOpenRecordings}
+                  className="inline-flex items-center justify-center gap-1.5 px-2 py-1.5 text-[11px] font-medium rounded-md bg-slate-800/50 hover:bg-slate-800 border border-slate-700/80 text-slate-200 whitespace-nowrap"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    {recordingsCount > 0 ? `Grabaciones (${recordingsCount})` : 'Grabaciones'}
                   </span>
-                </div>
-                <div className="flex justify-between text-slate-400">
-                  <span>Espacio disponible</span>
+                </button>
+              )}
+              {onOpenDiagnostics && (
+                <button
+                  type="button"
+                  onClick={onOpenDiagnostics}
+                  className="inline-flex items-center justify-center gap-1.5 px-2 py-1.5 text-[11px] font-medium rounded-md bg-slate-800/50 hover:bg-slate-800 border border-slate-700/80 text-slate-200 whitespace-nowrap"
+                >
+                  <Activity className="w-3.5 h-3.5 shrink-0" />
+                  <span>Diagnóstico</span>
+                </button>
+              )}
+            </div>
+
+            {/* Compact Motor de grabación summary (replaces tall dedicated column) */}
+            {recordingSnapshot && (
+              <div className="mt-auto border-t border-slate-800/70 pt-2 space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
                   <span
-                    className={`font-mono tabular-nums ${
-                      recordingSnapshot.lowSpaceWarning ? 'text-amber-300' : 'text-slate-200'
+                    className={`font-medium truncate ${
+                      recordingSnapshot.isRamFallback ? 'text-amber-300' : 'text-emerald-300'
+                    }`}
+                  >
+                    {recordingSnapshot.backend === 'tauri_disk'
+                      ? 'Disco directo'
+                      : recordingSnapshot.backend === 'web_fs_access'
+                        ? 'Disco progresivo'
+                        : 'RAM (respaldo)'}
+                  </span>
+                  <span
+                    className={`font-mono tabular-nums shrink-0 ${
+                      recordingSnapshot.lowSpaceWarning ? 'text-amber-300' : 'text-slate-300'
                     }`}
                   >
                     {recordingSnapshot.freeBytes !== null
-                      ? formatBytes(recordingSnapshot.freeBytes)
-                      : 'No disponible'}
+                      ? `${formatBytes(recordingSnapshot.freeBytes)} libres`
+                      : 'Espacio n/d'}
                   </span>
                 </div>
-                {isRecording && (
-                  <>
-                    <div className="flex justify-between text-slate-300">
-                      <span>Tiempo / Escrito</span>
-                      <span className="font-mono tabular-nums text-white">
-                        {Math.floor(recordingSeconds / 60)}:
-                        {String(recordingSeconds % 60).padStart(2, '0')} ·{' '}
-                        {formatBytes(recordedBytes)}
+
+                {onChangeRecordingContainer && !isRecording && (
+                  <div className="flex items-center gap-2">
+                    <label htmlFor="studio-container-select" className="text-slate-500 shrink-0">
+                      Formato
+                    </label>
+                    <select
+                      id="studio-container-select"
+                      value={recordingContainer}
+                      onChange={(e) =>
+                        onChangeRecordingContainer(e.target.value as RecordingContainer)
+                      }
+                      className="flex-1 min-w-0 px-1.5 py-0.5 text-[11px] bg-[#090D14] border border-slate-700 rounded text-slate-200 focus:outline-none focus:border-blue-500"
+                    >
+                      {(Object.keys(CONTAINER_OPTIONS) as RecordingContainer[]).map((k) => (
+                        <option key={k} value={k}>
+                          {CONTAINER_OPTIONS[k].label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setShowEngineDetails((v) => !v)}
+                  className="w-full flex items-center justify-between text-[11px] text-slate-400 hover:text-slate-200 transition-colors"
+                >
+                  <span className="truncate" title={recordingSnapshot.encoderLabel}>
+                    {recordingSnapshot.encoderLabel}
+                  </span>
+                  <span className="inline-flex items-center gap-0.5 shrink-0 ml-1">
+                    <span>Detalles</span>
+                    {showEngineDetails ? (
+                      <ChevronUp className="w-3 h-3" />
+                    ) : (
+                      <ChevronDown className="w-3 h-3" />
+                    )}
+                  </span>
+                </button>
+
+                {showEngineDetails && (
+                  <div className="space-y-1 pt-1 border-t border-slate-800/60 text-[10px] text-slate-400">
+                    <div className="flex justify-between gap-2">
+                      <span>Estado</span>
+                      <span className="font-mono text-slate-200">
+                        {STAGE_LABEL[recordingSnapshot.captureState]} ·{' '}
+                        {STAGE_LABEL[recordingSnapshot.encodingState]} ·{' '}
+                        {STAGE_LABEL[recordingSnapshot.recordingState]}
                       </span>
                     </div>
-                  </>
+                    {isRecording && (
+                      <div className="flex justify-between gap-2">
+                        <span>Escrito</span>
+                        <span className="font-mono tabular-nums text-slate-200">
+                          {formatBytes(recordedBytes)}
+                        </span>
+                      </div>
+                    )}
+                    {qsvStatus && (
+                      <p className="text-slate-500 leading-snug">
+                        Quick Sync: {qsvStatus}
+                      </p>
+                    )}
+                    {recordingSnapshot.warning && (
+                      <p className="text-amber-300 leading-snug">
+                        {recordingSnapshot.warning}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
-
-              {onChangeRecordingContainer && !isRecording && (
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    Formato de archivo
-                  </label>
-                  <select
-                    value={recordingContainer}
-                    onChange={(e) =>
-                      onChangeRecordingContainer(e.target.value as RecordingContainer)
-                    }
-                    className="w-full px-2 py-1 text-[11px] bg-[#090D14] border border-slate-700 rounded text-slate-200 focus:outline-none focus:border-blue-500"
-                  >
-                    {(Object.keys(CONTAINER_OPTIONS) as RecordingContainer[]).map((k) => (
-                      <option key={k} value={k}>
-                        {CONTAINER_OPTIONS[k].label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              {recordingSnapshot.warning && (
-                <p className="text-[11px] text-amber-300 leading-snug">
-                  {recordingSnapshot.warning}
-                </p>
-              )}
-              {qsvStatus && !recordingSnapshot.warning && (
-                <p className="text-[10px] text-slate-500 leading-snug">
-                  Quick Sync: {qsvStatus}
-                </p>
-              )}
-            </div>
-          )}
-        </aside>
+            )}
+          </div>
+        </section>
       </div>
     </div>
   );

@@ -35,11 +35,11 @@ npm run tauri:build
 ```
 
 El artefacto esperado aparecerá en:
-- `src-tauri/target/release/bundle/nsis/Kadro Studio_0.2.0_x64-setup.exe`
+- `src-tauri/target/release/bundle/nsis/Kadro Studio_0.2.1_x64-setup.exe`
 
 Configuración actual (`src-tauri/tauri.conf.json`):
 - `productName`: `Kadro Studio`
-- `version`: `0.2.0`
+- `version`: `0.2.1`
 - `identifier`: `com.kadrostudio.desktop`
 - `targets`: `["nsis"]`
 - `installMode`: `currentUser` (no exige permisos de administrador).
